@@ -12,9 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from schemas import DocumentType, ExtractionBase, INEData, PassportData
-from schemas import ine, passport
-from validators import ValidationIssue, validate_ine, validate_passport
+from schemas import BirthCertificateData, DocumentType, ExtractionBase, INEData, PassportData
+from schemas import birth_certificate, ine, passport
+from validators import ValidationIssue, validate_birth_certificate, validate_ine, validate_passport
 
 
 @dataclass(frozen=True)
@@ -27,12 +27,16 @@ class DocumentSpec:
 DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
     DocumentType.INE: DocumentSpec(INEData, ine.SYSTEM_PROMPT, validate_ine),
     DocumentType.PASAPORTE: DocumentSpec(PassportData, passport.SYSTEM_PROMPT, validate_passport),
+    DocumentType.ACTA_NACIMIENTO: DocumentSpec(
+        BirthCertificateData, birth_certificate.SYSTEM_PROMPT, validate_birth_certificate
+    ),
 }
 
 
 CLASSIFIER_SYSTEM_PROMPT = f"""\
 <role>
-Eres un clasificador de documentos de identidad a partir de una sola imagen.
+Eres un clasificador de documentos de identidad a partir de una sola imagen
+(INE, pasaporte o acta de nacimiento mexicana).
 </role>
 
 <document_types>

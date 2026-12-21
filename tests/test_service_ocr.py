@@ -54,14 +54,50 @@ async def test_blurry_image_never_reaches_ocr():
     assert engine.calls == 0
 
 
-async def test_glare_is_rejected():
+def _card_with_glare() -> bytes:
     img = cv2.imdecode(np.frombuffer(_sharp_card(), np.uint8), cv2.IMREAD_COLOR)
     cv2.circle(img, (800, 500), 260, (255, 255, 255), -1)   # mancha de flash
+    return _jpeg(img)
+
+
+async def test_glare_is_rejected_on_cards():
     engine = FakeEngine(ine_front_page())
-    result = await DocumentService(replace(SETTINGS, max_glare_ratio=0.04), ocr_engine=engine).process(_jpeg(img))
+    result = await DocumentService(replace(SETTINGS, max_glare_ratio=0.04), ocr_engine=engine).process(_card_with_glare())
     assert result.status == "rechazado"
     assert "Reflejo" in result.message
-    assert engine.calls == 0
+    assert result.classification.document_type.value == "ine"
+
+
+async def test_glare_does_not_reject_paper_documents():
+    # El papel blanco de un acta se ve como "reflejo"; solo descalifica plásticos y pasaportes.
+    from test_birth_certificate import acta_page
+
+    engine = FakeEngine(acta_page())
+    result = await DocumentService(replace(SETTINGS, max_glare_ratio=0.04), ocr_engine=engine).process(_card_with_glare())
+    assert result.status == "ok", result.issues
+    assert result.quality["ok"] is True
+
+
+async def test_pdf_is_rendered_and_processed():
+    from PIL import Image
+    import io
+
+    from test_birth_certificate import acta_page
+
+    rng = np.random.default_rng(3)
+    page = np.full((1100, 850), 255, np.uint8)
+    for _ in range(400):  # "texto": manchas oscuras para que no parezca borrosa
+        x, y = rng.integers(40, 800), rng.integers(40, 1050)
+        page[y:y + 6, x:x + 30] = 20
+    buffer = io.BytesIO()
+    Image.fromarray(page).save(buffer, format="PDF")
+
+    engine = FakeEngine(acta_page())
+    result = await DocumentService(SETTINGS, ocr_engine=engine).process(buffer.getvalue())
+    assert engine.calls == 1
+    assert result.status == "ok", result.issues
+    assert result.data["primer_apellido"] == "PÉREZ"
+    assert result.quality["document_cropped"] is False
 
 
 async def test_low_confidence_becomes_warning():

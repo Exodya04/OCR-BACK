@@ -8,11 +8,12 @@ qué hacer con ellas (rechazar, pedir revisión humana, etc.).
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Literal
 
-from schemas import INEData, PassportData
+from schemas import BirthCertificateData, INEData, PassportData
 
 Severity = Literal["error", "warning"]
 
@@ -66,6 +67,62 @@ def validate_curp(curp: str | None, field: str = "curp") -> list[ValidationIssue
     if curp_check_digit(curp[:17]) != int(curp[17]):
         return [ValidationIssue(field, "curp_digito", "El dígito verificador de la CURP no coincide.")]
     return []
+
+
+# Partículas que la CURP omite en apellidos y nombres compuestos ("DE LA CRUZ" → CRUZ).
+_CURP_PARTICLES = {"DA", "DAS", "DE", "DEL", "DER", "DI", "DIE", "DD", "EL", "LA", "LOS", "LAS", "LE", "LES",
+                   "MAC", "MC", "VAN", "VON", "Y"}
+# Nombres de pila tan comunes que la CURP usa el segundo nombre ("MARIA GUADALUPE" → G).
+_CURP_SKIPPED_NAMES = {"MARIA", "MA", "M", "JOSE", "J"}
+
+
+def _curp_words(text: str | None) -> list[str]:
+    if not text:
+        return []
+    text = text.upper().replace("Ñ", "X")  # la Ñ se escribe X en la CURP
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return re.sub(r"[^A-Z ]", " ", text).split()
+
+
+def _first_meaningful(words: list[str], skip: set[str]) -> str | None:
+    for word in words:
+        if word not in skip:
+            return word
+    return words[-1] if words else None
+
+
+def curp_name_letters(primer_apellido: str | None, segundo_apellido: str | None, nombres: str | None) -> str | None:
+    """Las 4 letras iniciales que la CURP debería tener según el nombre (reglas del RENAPO)."""
+    paterno = _first_meaningful(_curp_words(primer_apellido), _CURP_PARTICLES)
+    materno = _first_meaningful(_curp_words(segundo_apellido), _CURP_PARTICLES)
+    words = [w for w in _curp_words(nombres) if w not in _CURP_PARTICLES]
+    nombre = words[1] if len(words) > 1 and words[0] in _CURP_SKIPPED_NAMES else (words[0] if words else None)
+    if not paterno or not nombre:
+        return None
+    vowel = next((c for c in paterno[1:] if c in "AEIOU"), "X")
+    return paterno[0] + vowel + (materno[0] if materno else "X") + nombre[0]
+
+
+def check_curp_vs_person(
+    curp: str | None, *, fecha_nacimiento: str | None, sexo_hm: str | None,
+    primer_apellido: str | None = None, segundo_apellido: str | None = None, nombres: str | None = None,
+    field: str = "curp",
+) -> list[ValidationIssue]:
+    """Coherencia de una CURP válida con los demás datos impresos. Solo advertencias: la CURP
+    puede tener excepciones (palabras altisonantes, homonimias) que no se pueden deducir."""
+    if not curp or not CURP_RE.match(curp):
+        return []
+    issues: list[ValidationIssue] = []
+    birth = parse_iso_date(fecha_nacimiento)
+    if birth and curp[4:10] != birth.strftime("%y%m%d"):
+        issues.append(ValidationIssue(field, "curp_vs_fecha_nacimiento", "La fecha en la CURP no coincide con la fecha de nacimiento.", "warning"))
+    if sexo_hm and curp[10] in "HM" and curp[10] != sexo_hm:
+        issues.append(ValidationIssue(field, "curp_vs_sexo", "El sexo en la CURP no coincide con el impreso.", "warning"))
+    expected = curp_name_letters(primer_apellido, segundo_apellido, nombres)
+    # La 2.ª letra se cambia por X cuando las 4 forman una palabra inconveniente.
+    if expected and not (curp[:4] == expected or (curp[1] == "X" and curp[0] + curp[2:4] == expected[0] + expected[2:])):
+        issues.append(ValidationIssue(field, "curp_vs_nombre", f"Las iniciales de la CURP ({curp[:4]}) no corresponden al nombre ({expected}).", "warning"))
+    return issues
 
 
 # --------------------------------------------------------------------------- MRZ (ICAO 9303)
@@ -160,34 +217,174 @@ def validate_ine(data: INEData, today: date | None = None) -> list[ValidationIss
     return issues
 
 
+# Transliteración ICAO 9303: la MRZ no admite acentos y algunas letras se escriben con dos.
+_ICAO_TRANSLIT = str.maketrans({"Ä": "AE", "Ö": "OE", "Ü": "UE", "ß": "SS", "Æ": "AE", "Ø": "OE", "Å": "AA"})
+
+
+def _mrz_name_variants(text: str | None) -> set[str]:
+    """Formas comparables de un nombre impreso contra la MRZ: guiones, apóstrofos y acentos
+    se vuelven separadores o se quitan ('PÉREZ-GARCÍA' → 'PEREZ GARCIA'); con y sin la
+    transliteración alemana ('MÜLLER' → 'MULLER' y 'MUELLER')."""
+    if not text:
+        return set()
+    variants = set()
+    for candidate in (text.upper(), text.upper().translate(_ICAO_TRANSLIT)):
+        plain = "".join(c for c in unicodedata.normalize("NFKD", candidate) if not unicodedata.combining(c))
+        plain = re.sub(r"['’`]", "", plain)
+        variants.add(" ".join(re.sub(r"[^A-Z]", " ", plain).split()))
+    return variants
+
+
+def _mrz_names(line1: str) -> tuple[str, str]:
+    surnames, _, given = line1[5:].partition("<<")
+    clean = lambda s: " ".join(s.replace("<", " ").split())  # noqa: E731
+    return clean(surnames), clean(given)
+
+
+def _names_match(printed: str | None, mrz_value: str, *, truncated: bool) -> bool | None:
+    """True/False si se pudo comparar; None si falta alguno de los dos."""
+    if not printed or not mrz_value:
+        return None
+    variants = _mrz_name_variants(printed)
+    return mrz_value in variants or (truncated and any(v.startswith(mrz_value) for v in variants))
+
+
+# Gentilicios frecuentes → código ICAO. Lo que no esté aquí ni sea un código de 3 letras no se compara.
+_NATIONALITY_CODES = {
+    "MEX": ("MEXICANA", "MEXICANO", "MEXICAN", "MEXICO"),
+    "USA": ("ESTADOUNIDENSE", "AMERICAN", "AMERICANA", "UNITED STATES OF AMERICA", "UNITED STATES"),
+    "CAN": ("CANADIENSE", "CANADIAN"),
+    "ESP": ("ESPANOLA", "ESPANOL", "SPANISH"),
+    "COL": ("COLOMBIANA", "COLOMBIANO", "COLOMBIAN"),
+    "GTM": ("GUATEMALTECA", "GUATEMALTECO", "GUATEMALAN"),
+    "ARG": ("ARGENTINA", "ARGENTINO", "ARGENTINE"),
+    "BRA": ("BRASILENA", "BRASILENO", "BRAZILIAN"),
+    "VEN": ("VENEZOLANA", "VENEZOLANO", "VENEZUELAN"),
+    "CUB": ("CUBANA", "CUBANO", "CUBAN"),
+    "CHN": ("CHINA", "CHINO", "CHINESE"),
+    "FRA": ("FRANCESA", "FRANCES", "FRENCH"),
+    "D": ("ALEMANA", "ALEMAN", "GERMAN", "DEUTSCH", "DEU"),
+}
+
+
+def nationality_code(printed: str | None) -> str | None:
+    if not printed:
+        return None
+    plain = "".join(c for c in unicodedata.normalize("NFKD", printed.upper()) if not unicodedata.combining(c))
+    for part in re.split(r"[/,]", plain):  # 'MEXICANA/MEXICAN'
+        part = " ".join(re.sub(r"[^A-Z ]", " ", part).split())
+        for code, names in _NATIONALITY_CODES.items():
+            if part == code or part in names:
+                return code
+        if re.fullmatch(r"[A-Z]{3}", part):
+            return part
+    return None
+
+
+def _same_country(a: str, b: str) -> bool:
+    """Igualdad con las dos excepciones de la norma: Alemania es 'D' en la MRZ y el Reino
+    Unido tiene varios códigos de nacionalidad (GBR, GBD, GBN...)."""
+    a, b = a.replace("<", ""), b.replace("<", "")
+    return a == b or {a, b} <= {"D", "DEU"} or (a[:2] == b[:2] == "GB")
+
+
 def validate_passport(data: PassportData, today: date | None = None) -> list[ValidationIssue]:
     today = today or date.today()
     issues: list[ValidationIssue] = []
     for field in ("fecha_nacimiento", "fecha_expedicion", "fecha_caducidad"):
         issues += _check_iso_date(field, getattr(data, field))
 
+    birth = parse_iso_date(data.fecha_nacimiento)
+    issued = parse_iso_date(data.fecha_expedicion)
     expiry = parse_iso_date(data.fecha_caducidad)
     if expiry and expiry < today:
         issues.append(ValidationIssue("fecha_caducidad", "documento_vencido", f"El pasaporte caducó el {expiry.isoformat()}."))
+    if issued and expiry and issued >= expiry:
+        issues.append(ValidationIssue("fecha_expedicion", "fechas_incoherentes", "La fecha de expedición no es anterior a la de caducidad.", "warning"))
+    if birth and issued and birth > issued:
+        issues.append(ValidationIssue("fecha_nacimiento", "fechas_incoherentes", "La fecha de nacimiento es posterior a la de expedición.", "warning"))
 
-    if data.mrz_linea_1 is not None and (len(data.mrz_linea_1) != 44 or not data.mrz_linea_1.startswith("P")):
-        issues.append(ValidationIssue("mrz_linea_1", "mrz_formato", "La línea 1 de la MRZ debe tener 44 caracteres y empezar con 'P'."))
+    # CURP (pasaportes mexicanos): formato, dígito y coherencia con la persona.
+    sexo_hm = {"M": "H", "F": "M"}.get(data.sexo or "")
+    issues += validate_curp(data.curp)
+    issues += check_curp_vs_person(data.curp, fecha_nacimiento=data.fecha_nacimiento, sexo_hm=sexo_hm)
 
-    line2_issues = validate_td3_line2(data.mrz_linea_2)
-    issues += line2_issues
+    line1, line2 = data.mrz_linea_1, data.mrz_linea_2
+    if line1 is None and line2 is None:
+        issues.append(ValidationIssue(
+            "mrz", "mrz_ausente",
+            "No se encontró la zona de lectura mecánica (MRZ); los datos no se contrastaron contra ella.", "warning",
+        ))
+        return issues
+    line1_ok = line1 is not None and len(line1) == 44 and line1.startswith("P")
+    line2_issues = validate_td3_line2(line2)
+    if not line1_ok or line2 is None or line2_issues:
+        # Una MRZ mal leída no es una identidad inconsistente: se avisa y no se compara contra
+        # ella, porque compararía datos buenos contra una lectura dañada.
+        motivos = sorted({i.code.removeprefix("mrz_digito_") for i in line2_issues} | ({"linea_1"} if not line1_ok else set()))
+        issues.append(ValidationIssue(
+            "mrz", "mrz_no_verificable",
+            f"No se pudo verificar la MRZ ({', '.join(motivos) or 'incompleta'}); los datos no se contrastaron contra ella.",
+            "warning",
+        ))
+        return issues
 
-    # Coherencia MRZ ↔ zona visual (solo si la línea 2 tiene formato válido).
-    line2 = data.mrz_linea_2
-    if line2 and not any(i.code == "mrz_formato" for i in line2_issues):
-        mrz_number = line2[0:9].rstrip("<")
-        if data.numero_pasaporte and mrz_number != data.numero_pasaporte.replace(" ", ""):
-            issues.append(ValidationIssue("numero_pasaporte", "mrz_vs_visual", "El número de pasaporte no coincide con la MRZ."))
-        mrz_birth = _mrz_yymmdd_to_date(line2[13:19], future=False)
-        if mrz_birth and parse_iso_date(data.fecha_nacimiento) not in (None, mrz_birth):
-            issues.append(ValidationIssue("fecha_nacimiento", "mrz_vs_visual", "La fecha de nacimiento no coincide con la MRZ."))
-        mrz_expiry = _mrz_yymmdd_to_date(line2[21:27], future=True)
-        if mrz_expiry and expiry not in (None, mrz_expiry):
-            issues.append(ValidationIssue("fecha_caducidad", "mrz_vs_visual", "La fecha de caducidad no coincide con la MRZ."))
-        if data.sexo and line2[20] not in ("<", data.sexo):
-            issues.append(ValidationIssue("sexo", "mrz_vs_visual", "El sexo no coincide con la MRZ.", "warning"))
+    # Coherencia MRZ ↔ hoja de datos (solo con una MRZ íntegra).
+    mrz_number = line2[0:9].rstrip("<")
+    if data.numero_pasaporte and mrz_number != re.sub(r"[\s-]", "", data.numero_pasaporte.upper()):
+        issues.append(ValidationIssue("numero_pasaporte", "mrz_vs_visual", "El número de pasaporte no coincide con la MRZ."))
+    mrz_birth = _mrz_yymmdd_to_date(line2[13:19], future=False)
+    if mrz_birth and birth not in (None, mrz_birth):
+        issues.append(ValidationIssue("fecha_nacimiento", "mrz_vs_visual", "La fecha de nacimiento no coincide con la MRZ."))
+    mrz_expiry = _mrz_yymmdd_to_date(line2[21:27], future=True)
+    if mrz_expiry and expiry not in (None, mrz_expiry):
+        issues.append(ValidationIssue("fecha_caducidad", "mrz_vs_visual", "La fecha de caducidad no coincide con la MRZ."))
+    if data.sexo and line2[20] not in ("<", data.sexo):
+        issues.append(ValidationIssue("sexo", "mrz_vs_visual", "El sexo no coincide con la MRZ.", "warning"))
+
+    truncated = line1[43] != "<"  # sin relleno al final: el nombre no cupo y se abrevió
+    mrz_surnames, mrz_given = _mrz_names(line1)
+    for field, printed, mrz_value in (("apellidos", data.apellidos, mrz_surnames), ("nombres", data.nombres, mrz_given)):
+        if _names_match(printed, mrz_value, truncated=truncated) is False:
+            issues.append(ValidationIssue(field, "mrz_vs_visual", f"No coincide con la MRZ ('{mrz_value}').", "warning"))
+
+    code = nationality_code(data.nacionalidad)
+    mrz_nat = line2[10:13]
+    if code and mrz_nat.strip("<") and not _same_country(code, mrz_nat):
+        issues.append(ValidationIssue("nacionalidad", "mrz_vs_visual", f"La nacionalidad no coincide con la MRZ ({mrz_nat.strip('<')}).", "warning"))
+
+    # México pone la CURP en el número personal (14 posiciones: puede venir recortada).
+    personal = line2[28:42].strip("<")
+    if data.curp and personal and len(personal) >= 10 and not (data.curp.startswith(personal) or personal.startswith(data.curp)):
+        issues.append(ValidationIssue("curp", "mrz_vs_visual", "La CURP no corresponde al número personal de la MRZ.", "warning"))
+    return issues
+
+
+def validate_birth_certificate(data: BirthCertificateData, today: date | None = None) -> list[ValidationIssue]:
+    today = today or date.today()
+    issues: list[ValidationIssue] = []
+    for field in ("fecha_nacimiento", "fecha_registro"):
+        issues += _check_iso_date(field, getattr(data, field))
+
+    birth = parse_iso_date(data.fecha_nacimiento)
+    registered = parse_iso_date(data.fecha_registro)
+    if birth and birth > today:
+        issues.append(ValidationIssue("fecha_nacimiento", "fecha_futura", "La fecha de nacimiento está en el futuro."))
+    if birth and registered and registered < birth:
+        issues.append(ValidationIssue("fecha_registro", "fechas_incoherentes", "La fecha de registro es anterior al nacimiento."))
+    if registered and registered > today:
+        issues.append(ValidationIssue("fecha_registro", "fecha_futura", "La fecha de registro está en el futuro."))
+
+    if data.identificador_electronico is not None and not data.identificador_electronico.isdigit():
+        issues.append(ValidationIssue("identificador_electronico", "identificador_formato", "El identificador electrónico debe tener solo dígitos.", "warning"))
+
+    issues += validate_curp(data.curp)
+    issues += check_curp_vs_person(
+        data.curp, fecha_nacimiento=data.fecha_nacimiento, sexo_hm=data.sexo,
+        primer_apellido=data.primer_apellido, segundo_apellido=data.segundo_apellido, nombres=data.nombres,
+    )
+    for field in ("progenitor_1_curp", "progenitor_2_curp"):
+        issues += validate_curp(getattr(data, field), field)
+    if data.curp and data.curp in (data.progenitor_1_curp, data.progenitor_2_curp):
+        issues.append(ValidationIssue("curp", "curp_repetida", "La CURP de la persona registrada es igual a la de un progenitor."))
     return issues

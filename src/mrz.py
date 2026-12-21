@@ -160,14 +160,31 @@ def _looks_like_mrz(text: str) -> bool:
     return text.count("<") >= 2 and len(text) >= 20
 
 
+def _split_merged_td3(text: str) -> MRZResult:
+    """Separa un TD3 fundido: se prueba dónde empieza el renglón 2 y gana el corte cuyos
+    dígitos de control cuadran (una MRZ de verdad se valida a sí misma)."""
+    cuts = sorted(range(max(32, len(text) - 48), min(49, len(text) - 39)), key=lambda c: abs(c - 44))
+    results = [parse_td3(text[:cut], text[cut:]) for cut in cuts]
+    return next((r for r in results if r.checks_ok), results[0])
+
+
 def find_mrz(lines: list[str]) -> MRZResult | None:
     """Busca una MRZ TD3 o TD1 entre las líneas de texto (ya ordenadas de arriba a abajo)."""
-    candidates = [n for n in (normalize_mrz_text(t) for t in lines) if _looks_like_mrz(n)]
-    # TD3: una línea que empieza con P y otra de ~44 debajo.
-    for i in range(len(candidates) - 1):
-        first, second = candidates[i], candidates[i + 1]
-        if first.startswith("P") and 40 <= len(first) <= 48 and 40 <= len(second) <= 48:
+    normalized = [n for n in (normalize_mrz_text(t) for t in lines) if n]
+    candidates = [n for n in normalized if _looks_like_mrz(n)]
+    # TD3: una línea que empieza con P y la siguiente de ~44. Se toma cada renglón del OCR
+    # como un renglón de la MRZ (en vez de concatenar y cortar a 44): así, si el OCR se
+    # come un '<' del relleno, el renglón 2 no se recorre ni se pierde. El renglón 2 puede
+    # no traer ningún '<' (pasaportes mexicanos: la CURP llena el número personal).
+    for i in range(len(normalized) - 1):
+        first, second = normalized[i], normalized[i + 1]
+        if (first.startswith("P") and _looks_like_mrz(first) and 36 <= len(first) <= 48
+                and 40 <= len(second) <= 48 and re.match(r"^[A-Z0-9<]{9}\d", second)):
             return parse_td3(first, second)
+    # TD3 con los dos renglones fundidos en uno solo (pasa con fotos inclinadas).
+    for text in candidates:
+        if text.startswith("P") and 80 <= len(text) <= 92:
+            return _split_merged_td3(text)
     # TD1: tres líneas de ~30.
     for i in range(len(candidates) - 2):
         trio = candidates[i:i + 3]

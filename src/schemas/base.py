@@ -13,6 +13,7 @@ class DocumentType(str, Enum):
 
     INE = "ine"
     PASAPORTE = "pasaporte"
+    ACTA_NACIMIENTO = "acta_nacimiento"
     DESCONOCIDO = "desconocido"
 
 

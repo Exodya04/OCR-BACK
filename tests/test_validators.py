@@ -13,7 +13,7 @@ def _passport(**overrides) -> PassportData:
         illegible_fields=[], tipo="P", codigo_pais_emisor="UTO", numero_pasaporte="L898902C3",
         apellidos="ERIKSSON", nombres="ANNA MARIA", nacionalidad="UTO", fecha_nacimiento="1974-08-12",
         sexo="F", lugar_nacimiento=None, fecha_expedicion=None, fecha_caducidad="2012-04-15",
-        autoridad=None, mrz_linea_1=ICAO_LINE1, mrz_linea_2=ICAO_LINE2,
+        autoridad=None, curp=None, mrz_linea_1=ICAO_LINE1, mrz_linea_2=ICAO_LINE2,
     )
     base.update(overrides)
     return PassportData(**base)
@@ -49,10 +49,11 @@ def test_passport_not_expired_has_no_issues():
     assert validate_passport(_passport(), today=date(2010, 1, 1)) == []
 
 
-def test_passport_mrz_tampered_digit():
+def test_passport_mrz_tampered_digit_is_unverifiable_not_inconsistent():
     tampered = ICAO_LINE2[:9] + "7" + ICAO_LINE2[10:]
-    codes = {i.code for i in validate_passport(_passport(mrz_linea_2=tampered), today=date(2010, 1, 1))}
-    assert "mrz_digito_numero_pasaporte" in codes
+    issues = validate_passport(_passport(mrz_linea_2=tampered, numero_pasaporte="X12345678"), today=date(2010, 1, 1))
+    assert [(i.code, i.severity) for i in issues] == [("mrz_no_verificable", "warning")]
+    assert "numero_pasaporte" in issues[0].message
 
 
 def test_passport_visual_vs_mrz_mismatch():

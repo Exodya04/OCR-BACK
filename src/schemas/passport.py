@@ -22,6 +22,7 @@ class PassportData(ExtractionBase):
     fecha_expedicion: str | None = Field(description="Formato YYYY-MM-DD.")
     fecha_caducidad: str | None = Field(description="Formato YYYY-MM-DD.")
     autoridad: str | None = Field(description="Autoridad u oficina emisora.")
+    curp: str | None = Field(description="CURP impresa en la hoja de datos (solo pasaportes mexicanos).")
     mrz_linea_1: str | None = Field(description="Primera línea MRZ (44 caracteres), sin espacios.")
     mrz_linea_2: str | None = Field(description="Segunda línea MRZ (44 caracteres), sin espacios.")
 
@@ -33,7 +34,8 @@ Eres un sistema de extracción de datos de pasaportes (formato ICAO 9303, págin
 
 <instructions>
 - Transcribe los datos de la zona visual exactamente como aparecen; no corrijas ni completes.
-- Normaliza solo el formato: fechas a YYYY-MM-DD.
+- Normaliza solo el formato: fechas a YYYY-MM-DD; CURP en mayúsculas sin espacios.
+- La CURP solo la traen los pasaportes mexicanos; si no aparece, devuelve null (no la deduzcas).
 - Transcribe las dos líneas MRZ carácter por carácter, incluidos los '<', sin espacios.
   No ajustes la MRZ para que coincida con la zona visual: las discrepancias se validan después.
 - Si un campo no aparece, devuelve null. Si aparece pero no se lee con seguridad, devuelve null

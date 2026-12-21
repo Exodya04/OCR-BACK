@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "doc-extractor"
 version = "0.1.0"
-description = "Clasificación y extracción documental (INE, pasaporte, ...) a JSON con Claude, filtro de nitidez y validación determinista."
+description = "Clasificación y extracción documental (INE, pasaporte, acta de nacimiento) a JSON con Claude, filtro de nitidez y validación determinista."
 requires-python = ">=3.10"
 dependencies = [
     "anthropic>=0.70",
@@ -21,6 +21,8 @@ dependencies = [
     "paddleocr>=3.8,<4",
     # 3.3.x falla con oneDNN en Windows (ver src/ocr_engine.py); 3.2.2 funciona y es ~5x más rápido en CPU.
     "paddlepaddle==3.2.2",
+    # PDF → imagen (actas descargadas del portal del gobierno).
+    "pypdfium2>=4.30",
 ]
 
 [project.optional-dependencies]
@@ -35,7 +37,7 @@ dev = [
 package-dir = { "" = "src" }
 py-modules = [
     "config", "blur_check", "image_utils", "extractor", "validators", "registry", "service", "api",
-    "preprocess", "mrz", "ocr_layout", "ocr_engine", "ocr_parsers",
+    "preprocess", "mrz", "ocr_layout", "ocr_engine", "ocr_parsers", "pdf_input",
 ]
 
 [tool.setuptools.packages.find]

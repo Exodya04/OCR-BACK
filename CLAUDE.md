@@ -1,8 +1,8 @@
 # CLAUDE.md — doc-extractor
 
-Servicio que recibe la foto de un documento de identidad (INE, pasaporte), descarta fotos
-borrosas o con reflejos, clasifica el documento, extrae sus datos a JSON y los valida con reglas
-deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
+Servicio que recibe la foto (o el PDF) de un documento de identidad (INE, pasaporte, acta de
+nacimiento mexicana), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
+datos a JSON y los valida con reglas deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
 
 Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACTOR_BACKEND`:
 
@@ -13,15 +13,28 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
 
 ## Flujo
 
-**Común:** `blur_check.check_blur` (varianza del Laplaciano a 1000 px). Si es borrosa, se rechaza sin gastar nada más.
+**Común:** si llega un PDF, `pdf_input` convierte su 1.ª página en imagen (pypdfium2). Luego
+`blur_check.check_blur` (varianza del Laplaciano a 1000 px): si es borrosa, se rechaza sin gastar nada más.
 
 **OCR (`service._process_ocr`):**
-1. `preprocess.crop_document` — contorno del documento + corrección de perspectiva (si no lo encuentra, usa la foto completa).
-2. `preprocess.check_quality` — reflejo (`MAX_GLARE_RATIO`) y lado corto mínimo (`MIN_DOC_SHORT_SIDE`).
-3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón).
+1. `preprocess.crop_document` — contorno del documento + corrección de perspectiva (si no lo encuentra, usa la foto completa). Un PDF no se recorta.
+2. `preprocess.check_quality` — reflejo (`MAX_GLARE_RATIO`) y lado corto mínimo (`MIN_DOC_SHORT_SIDE`). La resolución
+   rechaza de inmediato; el reflejo se decide después de clasificar, porque el papel blanco de un acta parece reflejo:
+   solo rechaza INE y pasaportes.
+3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). Páginas verticales y PDF se leen a 2400 px.
 4. `ocr_parsers.parse_page` — `mrz.find_mrz` (TD3 pasaporte, TD1 reverso INE) + clasificación por palabras clave
    + extracción por etiquetas y posición. Corrige confusiones O/0, I/1, S/5… por posición y con dígitos verificadores.
+   El acta se lee por regiones: persona registrada arriba de "Datos de filiación" y un bloque por progenitor
+   (apilados o en dos columnas), para no mezclar las CURP de los padres con la del registrado.
 5. `validators.validate_<tipo>` + avisos `ocr_baja_confianza` para campos leídos con confianza < `OCR_MIN_CONFIDENCE`.
+
+**Validación por documento:**
+- Pasaporte: vigencia y orden de fechas; CURP (si la trae) contra nacimiento, sexo y el número personal de la MRZ;
+  hoja de datos contra la MRZ (número, fechas, sexo, nombres con guiones/acentos/transliteración ICAO, nacionalidad).
+  Una MRZ ausente o que no cuadra con sus dígitos de control es aviso `mrz_ausente`/`mrz_no_verificable`, no error:
+  ilegible no es lo mismo que inconsistente, y no se compara nada contra una lectura dañada.
+- Acta: fechas (registro después del nacimiento, nada en el futuro), CURP del registrado contra fecha, sexo e
+  iniciales del nombre (reglas RENAPO en `validators.curp_name_letters`), CURP de los progenitores.
 
 **Claude (`service._process_claude`):** `image_utils.prepare_image` → clasificación → extracción con el esquema
 de `registry.DOCUMENT_SPECS` → validadores.
@@ -35,6 +48,7 @@ de `registry.DOCUMENT_SPECS` → validadores.
 | `python scripts/run_local.py <imagen>` | Procesa una imagen e imprime el JSON, sin levantar la API. |
 | `python scripts/bench_ocr.py <imagen>` | Tiempo por imagen en modo OCR con los modelos ya cargados. |
 | `python scripts/make_synthetic_ine.py samples/ine_sintetica.jpg` | Genera una INE ficticia para pruebas. |
+| `python scripts/make_synthetic_docs.py samples` | Genera un acta (PNG y PDF) y un pasaporte mexicano ficticios. |
 
 ## PWA (`web/`)
 
@@ -48,6 +62,8 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 | `npm run build` | Compila a `web/dist`; FastAPI la sirve en `/` si la carpeta existe (mismo origen, sin CORS). |
 
 - Pantallas: `StartView` → `CameraView` (getUserMedia, guía ISO ID-1) → `ProcessingView` → `ResultView`. Estado en `App.vue`.
+- "Elegir foto o PDF" acepta PDF (actas): se envía tal cual y las vistas muestran una hoja genérica en lugar de la foto.
+- Campos por tipo de documento en `src/fields.ts` (`INE_FIELDS`, `PASSPORT_FIELDS`, `BIRTH_CERTIFICATE_FIELDS`).
 - Privacidad: foto y datos solo en memoria; el service worker precachea solo la app y nunca `/v1`.
 - Si la PWA vive en otro dominio que la API: `VITE_API_BASE_URL` al compilar y `CORS_ORIGINS` en el backend.
 - Iconos: `python web/scripts/make_icons.py` (usa el Pillow del venv).
@@ -77,5 +93,8 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 - Imágenes reales solo en `samples/` (ignorado por git): son datos personales. Para pruebas compartidas, usar sintéticas.
 - Pendiente de verificar con credenciales reales: si la MRZ del reverso de la INE usa H/M o el M/F de ICAO
   (`TODO` en `ocr_parsers.parse_ine`), y los diseños de INE modelo C/D (las reglas se probaron con el acomodo E/F/G/H).
+- Acta y pasaporte solo se han probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
+  etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente) y si en el pasaporte
+  mexicano la "M" impresa del sexo significa mujer o *male* (hoy el sexo se toma solo de la MRZ).
 - Modo Claude: `claude-opus-5-5`, `effort` configurable; no enviar `temperature`, `budget_tokens` ni `thinking: disabled`.
 - Código, comentarios y mensajes en español.
