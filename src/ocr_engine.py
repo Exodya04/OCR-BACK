@@ -1,0 +1,76 @@
+"""Adaptador de PaddleOCR (3.x). El resto del código solo conoce `OcrPage`/`OcrLine`.
+
+Para cambiar de motor (Tesseract, EasyOCR, docTR...) basta otra clase con el mismo
+método `read(image) -> OcrPage`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Protocol
+
+import numpy as np
+
+from ocr_layout import OcrLine, OcrPage
+
+logger = logging.getLogger(__name__)
+
+# Evita que PaddleX consulte en cada arranque qué fuente de modelos está disponible.
+os.environ.setdefault("DISABLE_MODEL_SOURCE_CHECK", "True")
+
+
+class OcrEngine(Protocol):
+    def read(self, image: np.ndarray) -> OcrPage: ...
+
+
+class PaddleOcrEngine:
+    """PaddleOCR en CPU. La primera vez descarga sus modelos y luego trabaja sin red.
+
+    Modelos por defecto: PP-OCRv5 "mobile" (detección + reconocimiento latino, incluye español).
+    Medido en una laptop de 12 hilos con oneDNN: ~2 s por imagen; los "medium"/"server"
+    de PP-OCRv6 tardan varias veces más.
+
+    oneDNN (`enable_mkldnn`) acelera ~5x en CPU, pero con paddlepaddle 3.3.x falla en
+    Windows ("ConvertPirAttribute2RuntimeAttribute not support"); por eso pyproject fija 3.2.2.
+    """
+
+    def __init__(
+        self,
+        lang: str = "es",
+        det_model: str | None = "PP-OCRv5_mobile_det",
+        rec_model: str | None = "latin_PP-OCRv5_mobile_rec",
+        enable_mkldnn: bool = True,
+    ) -> None:
+        from paddleocr import PaddleOCR  # import tardío: carga pesada
+
+        options: dict[str, object] = dict(
+            use_doc_orientation_classify=True,   # endereza fotos giradas 90/180/270°
+            use_doc_unwarping=False,             # el recorte con OpenCV ya corrige la perspectiva
+            use_textline_orientation=True,       # renglones de cabeza
+            enable_mkldnn=enable_mkldnn,
+        )
+        if det_model and rec_model:
+            options.update(text_detection_model_name=det_model, text_recognition_model_name=rec_model)
+        else:
+            options["lang"] = lang  # PaddleOCR elige los modelos por idioma
+        self._ocr = PaddleOCR(**options)
+        # El predictor no es seguro para usarse desde varios hilos a la vez.
+        self._lock = threading.Lock()
+
+    def read(self, image: np.ndarray) -> OcrPage:
+        with self._lock:
+            results = self._ocr.predict(image)
+        page = OcrPage(width=int(image.shape[1]), height=int(image.shape[0]))
+        for result in results:
+            texts = result["rec_texts"]
+            scores = result["rec_scores"]
+            boxes = result["rec_boxes"]   # [x_min, y_min, x_max, y_max] por renglón
+            for text, score, box in zip(texts, scores, boxes):
+                if not str(text).strip():
+                    continue
+                x0, y0, x1, y1 = (float(v) for v in box)
+                page.lines.append(OcrLine(text=str(text), confidence=float(score), x0=x0, y0=y0, x1=x1, y1=y1))
+        logger.debug("PaddleOCR leyó %d renglones", len(page.lines))
+        return page

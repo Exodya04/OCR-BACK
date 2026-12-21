@@ -1,0 +1,52 @@
+"""Registro de tipos de documento: esquema + prompt + validador.
+
+Para soportar un documento nuevo (p. ej. licencia de conducir):
+1. Agrega el valor en `schemas.base.DocumentType`.
+2. Crea `schemas/<documento>.py` con su modelo (hereda de `ExtractionBase`) y su `SYSTEM_PROMPT`.
+3. Escribe su función en `validators.py`.
+4. Regístralo en `DOCUMENT_SPECS`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from schemas import DocumentType, ExtractionBase, INEData, PassportData
+from schemas import ine, passport
+from validators import ValidationIssue, validate_ine, validate_passport
+
+
+@dataclass(frozen=True)
+class DocumentSpec:
+    output_model: type[ExtractionBase]
+    system_prompt: str
+    validate: Callable[..., list[ValidationIssue]]
+
+
+DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
+    DocumentType.INE: DocumentSpec(INEData, ine.SYSTEM_PROMPT, validate_ine),
+    DocumentType.PASAPORTE: DocumentSpec(PassportData, passport.SYSTEM_PROMPT, validate_passport),
+}
+
+
+CLASSIFIER_SYSTEM_PROMPT = f"""\
+<role>
+Eres un clasificador de documentos de identidad a partir de una sola imagen.
+</role>
+
+<document_types>
+{chr(10).join(f"- {t.value}" for t in DocumentType)}
+</document_types>
+
+<instructions>
+- Elige el tipo que corresponde a la imagen; usa 'desconocido' si no es ninguno de la lista
+  o si no estás seguro.
+- Indica qué cara es visible y si el texto principal se puede leer con seguridad.
+- No extraigas datos personales en esta etapa.
+</instructions>
+
+<output>
+Responde únicamente con el objeto JSON del esquema indicado.
+</output>
+"""

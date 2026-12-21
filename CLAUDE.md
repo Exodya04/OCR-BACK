@@ -1,0 +1,81 @@
+# CLAUDE.md — doc-extractor
+
+Servicio que recibe la foto de un documento de identidad (INE, pasaporte), descarta fotos
+borrosas o con reflejos, clasifica el documento, extrae sus datos a JSON y los valida con reglas
+deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
+
+Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACTOR_BACKEND`:
+
+| Motor | Qué usa | Costo | Notas |
+|---|---|---|---|
+| `ocr` (por defecto) | PaddleOCR local + reglas + MRZ | Gratis, sin red tras la 1.ª descarga de modelos | ~2 s/imagen en CPU con oneDNN |
+| `claude` | API de Anthropic (structured outputs + pydantic) | Pago por uso; requiere credencial | Más tolerante a diseños y fotos difíciles |
+
+## Flujo
+
+**Común:** `blur_check.check_blur` (varianza del Laplaciano a 1000 px). Si es borrosa, se rechaza sin gastar nada más.
+
+**OCR (`service._process_ocr`):**
+1. `preprocess.crop_document` — contorno del documento + corrección de perspectiva (si no lo encuentra, usa la foto completa).
+2. `preprocess.check_quality` — reflejo (`MAX_GLARE_RATIO`) y lado corto mínimo (`MIN_DOC_SHORT_SIDE`).
+3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón).
+4. `ocr_parsers.parse_page` — `mrz.find_mrz` (TD3 pasaporte, TD1 reverso INE) + clasificación por palabras clave
+   + extracción por etiquetas y posición. Corrige confusiones O/0, I/1, S/5… por posición y con dígitos verificadores.
+5. `validators.validate_<tipo>` + avisos `ocr_baja_confianza` para campos leídos con confianza < `OCR_MIN_CONFIDENCE`.
+
+**Claude (`service._process_claude`):** `image_utils.prepare_image` → clasificación → extracción con el esquema
+de `registry.DOCUMENT_SPECS` → validadores.
+
+## Comandos
+
+| Comando | Qué hace |
+|---|---|
+| `python -m pytest` | Tests (sin red: OCR y Claude simulados). |
+| `uvicorn api:app --app-dir src --reload` | API local en `http://127.0.0.1:8000` (docs en `/docs`). |
+| `python scripts/run_local.py <imagen>` | Procesa una imagen e imprime el JSON, sin levantar la API. |
+| `python scripts/bench_ocr.py <imagen>` | Tiempo por imagen en modo OCR con los modelos ya cargados. |
+| `python scripts/make_synthetic_ine.py samples/ine_sintetica.jpg` | Genera una INE ficticia para pruebas. |
+
+## PWA (`web/`)
+
+Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md` (cliente final escanea su propia identificación).
+
+| Comando (dentro de `web/`) | Qué hace |
+|---|---|
+| `npm install` | Dependencias (no usar pnpm desde el repo MIDE: su package.json tiene conflictos de merge). |
+| `npm run dev` | `http://localhost:5173`, con proxy de `/v1` y `/health` a `API_PROXY_TARGET` (por defecto `http://127.0.0.1:8000`). |
+| `npm run dev:movil` | Igual, pero en la red local con HTTPS autofirmado: la cámara solo funciona en HTTPS o localhost. |
+| `npm run build` | Compila a `web/dist`; FastAPI la sirve en `/` si la carpeta existe (mismo origen, sin CORS). |
+
+- Pantallas: `StartView` → `CameraView` (getUserMedia, guía ISO ID-1) → `ProcessingView` → `ResultView`. Estado en `App.vue`.
+- Privacidad: foto y datos solo en memoria; el service worker precachea solo la app y nunca `/v1`.
+- Si la PWA vive en otro dominio que la API: `VITE_API_BASE_URL` al compilar y `CORS_ORIGINS` en el backend.
+- Iconos: `python web/scripts/make_icons.py` (usa el Pillow del venv).
+
+## Dependencias delicadas
+
+- **OpenCV:** solo `opencv-contrib-python` (lo exige PaddleX). Si aparece también `opencv-python`, `cv2` queda roto:
+  `pip uninstall opencv-python` y `pip install --force-reinstall --no-deps opencv-contrib-python==4.10.0.84`.
+- **paddlepaddle fijo en 3.2.2:** con 3.3.x, oneDNN falla en Windows (`ConvertPirAttribute2RuntimeAttribute not support`).
+  Sin oneDNN (`OCR_ENABLE_MKLDNN=false`) funciona pero ~5x más lento. No subir la versión sin medir con `bench_ocr.py`.
+- Los modelos de PaddleOCR se guardan en `~/.paddlex/official_models` (se descargan la primera vez).
+
+## Agregar un tipo de documento
+
+1. Valor nuevo en `schemas/base.py::DocumentType`.
+2. `schemas/<doc>.py`: modelo que hereda de `ExtractionBase` + `SYSTEM_PROMPT` con etiquetas XML (modo Claude).
+3. `validate_<doc>` en `validators.py` + tests.
+4. Entrada en `registry.DOCUMENT_SPECS`.
+5. Modo OCR: palabras clave en `ocr_parsers.classify` y una función `parse_<doc>` que devuelva el mismo modelo.
+
+## Reglas
+
+- Esquemas: todos los campos obligatorios y `T | None` (null en vez de inventar). `extra="forbid"`.
+  Los formatos (CURP, MRZ, fechas) viven en `validators.py`, no en el esquema.
+- Nunca hardcodear credenciales, rutas locales ni modelos: todo sale de `config.Settings.from_env()` (`.env`).
+- Los tests no llaman a la API ni cargan PaddleOCR (usan motores falsos).
+- Imágenes reales solo en `samples/` (ignorado por git): son datos personales. Para pruebas compartidas, usar sintéticas.
+- Pendiente de verificar con credenciales reales: si la MRZ del reverso de la INE usa H/M o el M/F de ICAO
+  (`TODO` en `ocr_parsers.parse_ine`), y los diseños de INE modelo C/D (las reglas se probaron con el acomodo E/F/G/H).
+- Modo Claude: `claude-opus-5-5`, `effort` configurable; no enviar `temperature`, `budget_tokens` ni `thinking: disabled`.
+- Código, comentarios y mensajes en español.

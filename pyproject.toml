@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doc-extractor"
+version = "0.1.0"
+description = "Clasificación y extracción documental (INE, pasaporte, ...) a JSON con Claude, filtro de nitidez y validación determinista."
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.70",
+    "pydantic>=2.7",
+    "python-dotenv>=1.0",
+    # PaddleX exige la variante "contrib" de OpenCV; tener también opencv-python rompe cv2.
+    "opencv-contrib-python>=4.9",
+    "pillow>=10.3",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",   # requerido por FastAPI para UploadFile
+    # Modo OCR local (EXTRACTOR_BACKEND=ocr).
+    "paddleocr>=3.8,<4",
+    # 3.3.x falla con oneDNN en Windows (ver src/ocr_engine.py); 3.2.2 funciona y es ~5x más rápido en CPU.
+    "paddlepaddle==3.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+]
+
+# Layout plano dentro de src/ (módulos sueltos + paquete schemas/).
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+    "config", "blur_check", "image_utils", "extractor", "validators", "registry", "service", "api",
+    "preprocess", "mrz", "ocr_layout", "ocr_engine", "ocr_parsers",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
