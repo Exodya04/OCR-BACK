@@ -22,6 +22,29 @@ from validators import ValidationIssue
 Status = Literal["ok", "con_observaciones", "rechazado"]
 
 
+def _filled(data: ExtractionBase | None) -> int:
+    if data is None:
+        return 0
+    return sum(v not in (None, "", []) for k, v in data.model_dump().items() if k != "illegible_fields")
+
+
+def _control_verified(result: "ProcessResult") -> bool:
+    """¿La lectura trae sus datos de control (MRZ del pasaporte, CURP de la INE) y cuadran con sus dígitos?"""
+    if result.status == "rechazado" or result.data is None or result.classification is None:
+        return False
+    document_type = result.classification.document_type
+    codes = {issue["code"] for issue in result.issues}
+    if any(issue["severity"] == "error" for issue in result.issues):
+        return False
+    if document_type == DocumentType.PASAPORTE:
+        # MRZ leída y cuadrada con sus dígitos de control.
+        return bool(result.data.get("mrz_linea_2")) and not any(c.startswith("mrz_") for c in codes)
+    if document_type == DocumentType.INE:
+        # CURP leída, con formato y dígito verificador correctos.
+        return bool(result.data.get("curp")) and not any(c.startswith("curp_") for c in codes)
+    return False
+
+
 class ProcessResult(BaseModel):
     status: Status
     backend: str
@@ -102,20 +125,37 @@ class DocumentService:
 
         # El papel (actas) es blanco y el detector de reflejos lo confunde con brillo: el
         # reflejo solo descalifica credenciales plásticas y pasaportes, y eso se sabe tras leer.
+        # Páginas verticales y PDF se leen más grandes (letra chica).
         portrait = document.shape[0] > document.shape[1]
-        page = self.ocr_engine.read(resize_for_ocr(document, target_long_side=2400 if from_pdf or portrait else 1600))
+        large = from_pdf or portrait
+        page = self.ocr_engine.read(resize_for_ocr(document, target_long_side=2400 if large else 1600))
         parsed = parse_page(page, min_confidence=self.settings.ocr_min_confidence)
-        is_paper = parsed.classification.document_type == DocumentType.ACTA_NACIMIENTO
-        if glare_reasons and not is_paper:
-            return ProcessResult(status="rechazado", backend="ocr", blur=blur, quality=quality_info,
-                                 classification=parsed.classification, message=" ".join(glare_reasons))
-        if glare_reasons:
-            quality_info = {**quality_info, "ok": True, "reasons": []}
+        if large and max(document.shape[:2]) < 2400 and parsed.classification.document_type != DocumentType.ACTA_NACIMIENTO \
+                and not _control_verified(self._finish("ocr", blur, parsed.classification, parsed.data, [], None)):
+            # Una imagen chica ampliada casi 3x a veces hace que el OCR voltee la MRZ; a otras sí
+            # les sirve. Si la primera lectura no verificó sus datos de control, se lee a 1600 y
+            # se queda la que los verifique o, si ninguna, la que traiga más campos.
+            small = parse_page(self.ocr_engine.read(resize_for_ocr(document, target_long_side=1600)),
+                               min_confidence=self.settings.ocr_min_confidence)
+            small_result = self._finish("ocr", blur, small.classification, small.data, [], None)
+            if _control_verified(small_result) or _filled(small.data) > _filled(parsed.data):
+                parsed = small
         extra = [
             ValidationIssue(field, "ocr_baja_confianza", "Lectura con confianza baja; revisar manualmente.", "warning")
             for field in parsed.low_confidence_fields
         ]
-        return self._finish("ocr", blur, parsed.classification, parsed.data, extra, quality_info)
+        if not glare_reasons:
+            return self._finish("ocr", blur, parsed.classification, parsed.data, extra, quality_info)
+
+        # El detector de reflejo cuenta píxeles casi blancos, y eso también lo da el papel (actas,
+        # escaneos con la página vacía del pasaporte). Por eso no rechaza solo: rechaza cuando,
+        # además, los datos de control no se pudieron verificar.
+        tolerated = {**quality_info, "ok": True, "reasons": [], "glare_tolerated": True}
+        result = self._finish("ocr", blur, parsed.classification, parsed.data, extra, tolerated)
+        if parsed.classification.document_type == DocumentType.ACTA_NACIMIENTO or _control_verified(result):
+            return result
+        return ProcessResult(status="rechazado", backend="ocr", blur=blur, quality=quality_info,
+                             classification=parsed.classification, message=" ".join(glare_reasons))
 
     # ------------------------------------------------------------------ Claude
 

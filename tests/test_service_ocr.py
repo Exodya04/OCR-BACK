@@ -60,12 +60,54 @@ def _card_with_glare() -> bytes:
     return _jpeg(img)
 
 
-async def test_glare_is_rejected_on_cards():
-    engine = FakeEngine(ine_front_page())
+async def test_glare_is_rejected_when_it_hides_control_data():
+    # La CURP no cuadra con su dígito: el reflejo pudo haberla tapado, así que se pide otra foto.
+    engine = FakeEngine(ine_front_page(curp_text="PEGJ900517HDFRRN07"))
     result = await DocumentService(replace(SETTINGS, max_glare_ratio=0.04), ocr_engine=engine).process(_card_with_glare())
     assert result.status == "rechazado"
     assert "Reflejo" in result.message
     assert result.classification.document_type.value == "ine"
+
+
+async def test_glare_is_tolerated_when_control_data_verifies():
+    # Escaneos con fondo o página blanca: el "reflejo" no tapó la CURP, que cuadra con su dígito.
+    engine = FakeEngine(ine_front_page())
+    result = await DocumentService(replace(SETTINGS, max_glare_ratio=0.04), ocr_engine=engine).process(_card_with_glare())
+    assert result.status != "rechazado", result.message
+    assert result.quality["glare_tolerated"] is True
+
+
+class ScaleEngine(FakeEngine):
+    """Ampliada a 2400 devuelve una lectura mala; a 1600, la buena."""
+
+    def __init__(self, big: OcrPage, small: OcrPage) -> None:
+        super().__init__(small)
+        self.big = big
+        self.sizes: list[int] = []
+
+    def read(self, image):
+        self.calls += 1
+        self.sizes.append(max(image.shape[:2]))
+        return self.big if self.sizes[-1] > 1600 else self.page
+
+
+def _small_portrait() -> bytes:
+    img = cv2.imdecode(np.frombuffer(_sharp_card(), np.uint8), cv2.IMREAD_COLOR)
+    return _jpeg(cv2.resize(cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE), (600, 840)))
+
+
+async def test_small_portrait_is_reread_at_1600_when_control_data_fails():
+    # Un pasaporte escaneado de 843 px agrandado a 2400 hacía que el OCR volteara la MRZ.
+    engine = ScaleEngine(ine_front_page(curp_text="ILEGIBLE"), ine_front_page())
+    result = await DocumentService(SETTINGS, ocr_engine=engine).process(_small_portrait())
+    assert engine.sizes == [2400, 1600]
+    assert result.data["curp"] and not any(i["code"].startswith("curp_") for i in result.issues)
+
+
+async def test_no_second_read_when_first_verifies():
+    engine = ScaleEngine(ine_front_page(), ine_front_page())
+    await DocumentService(SETTINGS, ocr_engine=engine).process(_small_portrait())
+    assert engine.sizes == [2400]
 
 
 async def test_glare_does_not_reject_paper_documents():

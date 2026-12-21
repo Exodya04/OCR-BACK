@@ -19,9 +19,13 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
 **OCR (`service._process_ocr`):**
 1. `preprocess.crop_document` — contorno del documento + corrección de perspectiva (si no lo encuentra, usa la foto completa). Un PDF no se recorta.
 2. `preprocess.check_quality` — reflejo (`MAX_GLARE_RATIO`) y lado corto mínimo (`MIN_DOC_SHORT_SIDE`). La resolución
-   rechaza de inmediato; el reflejo se decide después de clasificar, porque el papel blanco de un acta parece reflejo:
-   solo rechaza INE y pasaportes.
-3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). Páginas verticales y PDF se leen a 2400 px.
+   rechaza de inmediato. El reflejo se decide después de leer, porque el detector cuenta píxeles casi blancos y eso
+   también lo da el papel (actas, escaneos del pasaporte abierto con la página de arriba en blanco): nunca rechaza
+   un acta, y en INE/pasaporte solo rechaza si los datos de control no se verificaron (`service._control_verified`:
+   MRZ con sus dígitos en pasaporte, CURP con su dígito en INE).
+3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). Páginas verticales y PDF se leen a 2400 px;
+   si la imagen era chica y esa lectura no verifica sus datos de control, se relee a 1600 y se queda la mejor
+   (ampliada ~3x, PaddleOCR llegó a voltear la MRZ de un pasaporte escaneado).
 4. `ocr_parsers.parse_page` — `mrz.find_mrz` (TD3 pasaporte, TD1 reverso INE) + clasificación por palabras clave
    + extracción por etiquetas y posición. Corrige confusiones O/0, I/1, S/5… por posición y con dígitos verificadores.
    El acta se lee por regiones: persona registrada arriba de "Datos de filiación" y un bloque por progenitor
@@ -93,8 +97,8 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 - Imágenes reales solo en `samples/` (ignorado por git): son datos personales. Para pruebas compartidas, usar sintéticas.
 - Pendiente de verificar con credenciales reales: si la MRZ del reverso de la INE usa H/M o el M/F de ICAO
   (`TODO` en `ocr_parsers.parse_ine`), y los diseños de INE modelo C/D (las reglas se probaron con el acomodo E/F/G/H).
-- Acta y pasaporte solo se han probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
-  etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente) y si en el pasaporte
-  mexicano la "M" impresa del sexo significa mujer o *male* (hoy el sexo se toma solo de la MRZ).
+- El acta solo se ha probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
+  etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente). El pasaporte ya se
+  probó con 9 fotos reales (`samples/pasaportes/`, ignorado): el sexo impreso es M/F (masculino/femenino) como en la MRZ.
 - Modo Claude: `claude-opus-5-5`, `effort` configurable; no enviar `temperature`, `budget_tokens` ni `thinking: disabled`.
 - Código, comentarios y mensajes en español.
