@@ -1,7 +1,7 @@
 # CLAUDE.md — doc-extractor
 
 Servicio que recibe la foto (o el PDF) de un documento de identidad (INE, pasaporte, acta de
-nacimiento mexicana), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
+nacimiento mexicana, licencia para conducir de la CDMX), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
 datos a JSON y los valida con reglas deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
 
 Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACTOR_BACKEND`:
@@ -16,23 +16,44 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
 **Común:** si llega un PDF, `pdf_input` convierte su 1.ª página en imagen (pypdfium2). Luego
 `blur_check.check_blur` (varianza del Laplaciano a 1000 px): si es borrosa, se rechaza sin gastar nada más.
 
-**OCR (`service._process_ocr`):**
+**OCR (`service._process_ocr` → `_process_image`):**
 1. `preprocess.crop_document` — contorno del documento + corrección de perspectiva (si no lo encuentra, usa la foto completa). Un PDF no se recorta.
 2. `preprocess.check_quality` — reflejo (`MAX_GLARE_RATIO`) y lado corto mínimo (`MIN_DOC_SHORT_SIDE`). La resolución
    rechaza de inmediato. El reflejo se decide después de leer, porque el detector cuenta píxeles casi blancos y eso
    también lo da el papel (actas, escaneos del pasaporte abierto con la página de arriba en blanco): nunca rechaza
    un acta, y en INE/pasaporte solo rechaza si los datos de control no se verificaron (`service._control_verified`:
    MRZ con sus dígitos en pasaporte, CURP con su dígito en INE).
-3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). Páginas verticales y PDF se leen a 2400 px;
+3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). PaddleOCR
+   endereza la foto (`use_doc_orientation_classify`) y da las cajas sobre la imagen ya girada: `OcrPage.angle` y
+   `OcrPage.image` guardan ese giro y esa imagen (BGR), para que QR, firma y recortes usen las mismas coordenadas.
+   Así una licencia tomada en horizontal se lee igual que en vertical. Páginas verticales y PDF se leen a 2400 px;
    si la imagen era chica y esa lectura no verifica sus datos de control, se relee a 1600 y se queda la mejor
-   (ampliada ~3x, PaddleOCR llegó a voltear la MRZ de un pasaporte escaneado).
+   (ampliada ~3x, PaddleOCR llegó a voltear la MRZ de un pasaporte escaneado). La licencia no usa esa relectura:
+   se lee otra vez, enderezada, con `preprocess.suppress_background_pattern` (canal de brillo: los colores pastel
+   quedan casi blancos y el texto sigue oscuro) y las dos lecturas se combinan campo por campo
+   (`service._merge_license`): la mejor manda y la otra llena huecos. Si falta el tipo, `_license_type_letter` lee
+   reducida la zona a la derecha de la CURP, donde va la letra grande que el OCR no detecta a 2400 px.
+   **Varias credenciales en una foto (`cards.py`):** tras la primera lectura, `card_regions` busca los títulos
+   "INSTITUTO NACIONAL ELECTORAL" y "LICENCIA PARA CONDUCIR" y estima de cada uno la credencial completa (proporción
+   del título y tamaño ID-1). Con 2 o más, `crop_cards` las recorta de la foto original girada y cada recorte pasa
+   por todo el flujo (`_process_many`, resolución mínima al 60 %); la respuesta trae `documents` (un resultado por
+   credencial) y arriba un resumen (`summarize_many`: ok si todas, rechazado si ninguna, si no con_observaciones).
+   Con una sola licencia que `crop_document` no recortó, se procesa su recorte (folio, QR y tipo dependen de la
+   posición dentro del plástico); la INE sola no se recorta así porque perdía datos. El recorte hereda el tipo del
+   título (`parse_page(hint=...)`) por si en el recorte no se lee. Se probó segmentar por color y por bordes: con
+   plástico claro sobre madera y reflejos no salía el contorno.
 4. `ocr_parsers.parse_page` — `mrz.find_mrz` (TD3 pasaporte, TD1 reverso INE) + clasificación por palabras clave
    + extracción por etiquetas y posición. Corrige confusiones O/0, I/1, S/5… por posición y con dígitos verificadores.
    El acta se lee por regiones: persona registrada arriba de "Datos de filiación" y un bloque por progenitor
    (apilados o en dos columnas), para no mezclar las CURP de los padres con la del registrado.
+   La licencia (`parse_driver_license`) se clasifica solo si trae el título "LICENCIA PARA CONDUCIR" y se lee por
+   anclas: folio arriba a la derecha, nombre en los renglones justo arriba de la CURP, "PERMANENTE", "TIPO" con su
+   letra, etiquetas de expedición y antigüedad. QR (`detect_qr`, solo lo localiza, no lo decodifica) y firma
+   (`detect_signature`, tinta fuera de las cajas de texto) se buscan en la imagen, abajo a la derecha e izquierda.
 5. `validators.validate_<tipo>` + avisos `ocr_baja_confianza` para campos leídos con confianza < `OCR_MIN_CONFIDENCE`.
    Antes, en `_finish` (los dos motores): con menos de `MIN_DATA_FIELDS` (3) datos leídos se rechaza con
-   "Datos insuficientes…", aunque se haya reconocido el tipo (`side` e `illegible_fields` no cuentan). Antes, una
+   "Datos insuficientes…", aunque se haya reconocido el tipo (`side`, `illegible_fields` y, de la licencia, `documento`, `entidad`,
+   `tiene_qr` y `tiene_firma` no cuentan). Antes, una
    credencial lejana en una foto de webcam salía como "Datos leídos" sin ningún dato.
 
 **Validación por documento:**
@@ -42,6 +63,9 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
   ilegible no es lo mismo que inconsistente, y no se compara nada contra una lectura dañada.
 - Acta: fechas (registro después del nacimiento, nada en el futuro), CURP del registrado contra fecha, sexo e
   iniciales del nombre (reglas RENAPO en `validators.curp_name_letters`), CURP de los progenitores.
+- Licencia: CURP, expedición (no futura ni antes del nacimiento de la CURP), folio y tipo (avisos), vigencia
+  "PERMANENTE" o fecha no vencida; avisos si no es de la CDMX o si no se encontró el QR. La firma no da aviso:
+  el frente real del diseño 2026 no la trae (lleva el escudo); `tiene_firma` queda solo como dato.
 
 **Claude (`service._process_claude`):** `image_utils.prepare_image` → clasificación → extracción con el esquema
 de `registry.DOCUMENT_SPECS` → validadores.
@@ -78,8 +102,13 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
   No dispara sola: sin guía no sabe si hay un documento enfrente (una escena nítida vacía saldría en verde); el
   servidor rechaza las fotos sin datos. Umbrales calibrados con `samples/` desenfocadas (dic-2026) sobre el documento
   recortado; con fondo, movimiento y acta faltan revisarse con la cámara real: `?calidad` muestra las medidas.
+- Botón "Instalar como app" (`useInstallPrompt.ts`, importado en `main.ts` para no perder el aviso): guarda el
+  `beforeinstallprompt` de Edge/Chrome/Android y lo lanza desde la pantalla de inicio; en iPhone/iPad muestra cómo
+  instalar desde Compartir. Solo aparece en la versión compilada (`localhost:8000` o HTTPS): `npm run dev` no
+  genera service worker y el navegador no avisa.
 - "Elegir foto o PDF" acepta PDF (actas): se envía tal cual y las vistas muestran una hoja genérica en lugar de la foto.
-- Campos por tipo de documento en `src/fields.ts` (`INE_FIELDS`, `PASSPORT_FIELDS`, `BIRTH_CERTIFICATE_FIELDS`).
+- Campos por tipo de documento en `src/fields.ts` (`INE_FIELDS`, `PASSPORT_FIELDS`, `BIRTH_CERTIFICATE_FIELDS`,
+  `DRIVER_LICENSE_FIELDS`).
 - Privacidad: foto y datos solo en memoria; el service worker precachea solo la app y nunca `/v1`.
 - Si la PWA vive en otro dominio que la API: `VITE_API_BASE_URL` al compilar y `CORS_ORIGINS` en el backend.
 - Iconos: `python web/scripts/make_icons.py` (usa el Pillow del venv).
@@ -112,5 +141,12 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 - El acta solo se ha probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
   etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente). El pasaporte ya se
   probó con 9 fotos reales (`samples/pasaportes/`, ignorado): el sexo impreso es M/F (masculino/femenino) como en la MRZ.
+- Licencia de la CDMX (diseño 2026) probada con 1 licencia real en 4 fotos (vertical, horizontal en los dos
+  sentidos y junto a 3 INE; `samples/varias/`, ignorado, dic-2026): fechas dd/mm/aa con año de 2 dígitos
+  (`ocr_parsers._license_date`), etiqueta "CURP" en su renglón, folio letra + 8 dígitos arriba de "Licencia No.",
+  "TIPO DE SANGRE" no es la etiqueta del tipo, QR abajo a la derecha (OpenCV lo encuentra a media resolución).
+  Licencias de otros estados se clasifican igual pero salen con el aviso `entidad_no_soportada`.
+- Varias credenciales: todas deben tener el mismo giro (se endereza la foto completa), el reverso de la INE (sin
+  título) no se separa, y un pasaporte o acta junto a credenciales no se separa.
 - Modo Claude: `claude-opus-5-5`, `effort` configurable; no enviar `temperature`, `budget_tokens` ni `thinking: disabled`.
 - Código, comentarios y mensajes en español.

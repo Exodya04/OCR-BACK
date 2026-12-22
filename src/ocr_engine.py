@@ -62,8 +62,17 @@ class PaddleOcrEngine:
     def read(self, image: np.ndarray) -> OcrPage:
         with self._lock:
             results = self._ocr.predict(image)
-        page = OcrPage(width=int(image.shape[1]), height=int(image.shape[0]))
+        page = OcrPage(width=int(image.shape[1]), height=int(image.shape[0]), image=image)
         for result in results:
+            # Con `use_doc_orientation_classify` PaddleOCR endereza la foto (90/180/270°) y las cajas
+            # quedan en la imagen enderezada: se guarda esa imagen y su ángulo.
+            pre = result.get("doc_preprocessor_res") if hasattr(result, "get") else None
+            oriented = pre.get("output_img") if pre is not None and hasattr(pre, "get") else None
+            if isinstance(oriented, np.ndarray):
+                # PaddleOCR la devuelve en RGB; el resto del código trabaja en BGR (OpenCV).
+                page.image = np.ascontiguousarray(oriented[..., ::-1])
+                page.height, page.width = (int(v) for v in oriented.shape[:2])
+                page.angle = int(pre.get("angle", 0) or 0)
             texts = result["rec_texts"]
             scores = result["rec_scores"]
             boxes = result["rec_boxes"]   # [x_min, y_min, x_max, y_max] por renglón

@@ -10,17 +10,32 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 
+from typing import TYPE_CHECKING
+
 from mrz import MRZResult, find_mrz
 from ocr_layout import OcrLine, OcrPage, find_label, fold, lines_between, text_after_label, value_near
-from schemas import BirthCertificateData, DocumentClassification, DocumentType, INEData, PassportData
-from validators import CURP_RE, curp_check_digit
+from schemas import (
+    BirthCertificateData,
+    DocumentClassification,
+    DocumentType,
+    DriverLicenseData,
+    INEData,
+    PassportData,
+)
+from schemas.driver_license import CDMX, DOCUMENT_NAME
+from validators import CURP_RE, LICENSE_NUMBER_RE, curp_check_digit
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 @dataclass
 class ParsedDocument:
     classification: DocumentClassification
-    data: INEData | PassportData | BirthCertificateData | None
+    data: INEData | PassportData | BirthCertificateData | DriverLicenseData | None
     low_confidence_fields: list[str] = field(default_factory=list)
+    # Cajas útiles para una segunda mirada del servicio (p. ej. la CURP de la licencia).
+    anchors: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
 
 
 class _Tracker:
@@ -43,17 +58,28 @@ _ACTA_KEYS = ("ACTA DE NACIMIENTO", "REGISTRO CIVIL", "IDENTIFICADOR ELECTRONICO
               "PERSONA REGISTRADA")
 
 
+_LICENSE_TITLE = r"LICENCIA\s*(?:PARA|DE)?\s*CONDUCIR"
+_LICENSE_KEYS = ("PERMANENTE", "CAPITAL DE LA TRANSFORMACION", "CIUDAD DE MEXICO")
+
+
 def classify(page: OcrPage, mrz: MRZResult | None) -> DocumentClassification:
     text = fold(page.full_text())
     ine_score = sum(key in text for key in _INE_KEYS) +(2 if mrz and mrz.format == "TD1" and mrz.issuing_state == "MEX" else 0)
     passport_score = sum(key in text for key in _PASSPORT_KEYS) + (2 if mrz and mrz.format == "TD3" else 0)
     acta_score = sum(key in text for key in _ACTA_KEYS)
+    # El título es obligatorio: "CIUDAD DE MEXICO" o "PERMANENTE" solos también salen en un domicilio o un acta.
+    license_title = bool(re.search(_LICENSE_TITLE, text))
+    license_score = (2 + sum(key in text for key in _LICENSE_KEYS) + bool(re.search(r"\bTIPO\s*[A-E]\b", text))
+                     if license_title else 0)
     mean_conf = sum(l.confidence for l in page.lines) / len(page.lines) if page.lines else 0.0
     legible = mean_conf >= 0.6 and len(page.lines) >= 5
 
-    if ine_score == 0 and passport_score == 0 and acta_score == 0:
+    if ine_score == 0 and passport_score == 0 and acta_score == 0 and license_score == 0:
         return DocumentClassification(document_type=DocumentType.DESCONOCIDO, side="no_aplica", is_legible=legible,
-                                      reason="No se encontraron textos de INE, pasaporte ni acta de nacimiento.")
+                                      reason="No se encontraron textos de INE, pasaporte, acta ni licencia.")
+    if license_score > max(ine_score, passport_score, acta_score):
+        return DocumentClassification(document_type=DocumentType.LICENCIA_CONDUCIR, side="anverso", is_legible=legible,
+                                      reason=f"Textos de licencia para conducir (puntaje {license_score}).")
     if acta_score > max(ine_score, passport_score):
         return DocumentClassification(document_type=DocumentType.ACTA_NACIMIENTO, side="no_aplica", is_legible=legible,
                                       reason=f"Textos de acta de nacimiento (puntaje {acta_score}).")
@@ -128,7 +154,9 @@ _MONTHS = {"ENE": 1, "JAN": 1, "FEB": 2, "MAR": 3, "ABR": 4, "APR": 4, "MAY": 5,
 def parse_date(text: str) -> str | None:
     """'17/05/1990', '17 05 1990', '17 MAY/MAY 1990', '17 ENE /JAN 1990', '17 DE MAYO DE 1990' → '1990-05-17'."""
     t = fold(text)
-    if m := re.search(r"(\d{1,2})\s*[/.\- ]\s*(\d{2})\s*[/.\- ]\s*(\d{4})", t):
+    if m := re.search(r"\b(\d{4})\s*[/.\-]\s*(\d{2})\s*[/.\-]\s*(\d{2})\b", t):  # ya viene como YYYY-MM-DD
+        year, month, day = int(m[1]), int(m[2]), int(m[3])
+    elif m := re.search(r"(\d{1,2})\s*[/.\- ]\s*(\d{2})\s*[/.\- ]\s*(\d{4})", t):
         day, month, year = int(m[1]), int(m[2]), int(m[3])
     elif m := re.search(r"(\d{1,2})\s*(?:DE\s+)?([A-Z]{3,10})(?:\s*/\s*[A-Z]{3,4})?\s*(?:DEL?\s+)?(\d{4})", t):
         month = _MONTHS.get(m[2][:4]) or _MONTHS.get(m[2][:3])
@@ -151,9 +179,10 @@ def _label_value(page: OcrPage, pattern: str, value_regex: str, *, exclude: str 
     inline = re.search(value_regex, fold(text_after_label(label, pattern)))
     if inline:
         return inline.group(0), label
-    near = value_near(page, label, exclude=exclude)
-    if near is not None and (m := re.search(value_regex, fold(near.text))):
-        return m.group(0), near
+    # A la derecha y, si lo de la derecha no tiene la forma del valor (p. ej. otra columna), debajo.
+    for near in (value_near(page, label, below=False, exclude=exclude), value_near(page, label, right=False, exclude=exclude)):
+        if near is not None and (m := re.search(value_regex, fold(near.text))):
+            return m.group(0), near
     return None, None
 
 
@@ -476,12 +505,194 @@ def parse_birth_certificate(page: OcrPage, min_confidence: float) -> tuple[Birth
     return data, track.low
 
 
+# --------------------------------------------------------------------------- licencia para conducir
+
+_LICENSE_LABELS = (r"LICENCIA|CONDUCIR|CIUDAD DE MEXICO|CDMX|CAPITAL|TRANSFORMACION|GOBIERNO|SECRETARIA|MOVILIDAD|"
+                   r"NOMBRE|APELLIDO|CURP|EXPEDICION|EXPEDIDA|ANTIGUEDAD|VIGENCIA|PERMANENTE|\bTIPO\b|FIRMA|"
+                   r"FOLIO|NUMERO|\bNO\b|FECHA|NACIONALIDAD|MEXICANA|SANGRE|DESCONOCIDO|ESTADOS UNIDOS|TRANSPORTE")
+# La licencia de la CDMX imprime las fechas con año de 2 dígitos ("03/01/26").
+_DATE_VALUE = (r"\d{4}\s*[/.\-]\s*\d{2}\s*[/.\-]\s*\d{2}|"
+               r"\d{1,2}\s*[/.\- ]\s*(?:\d{2}|[A-Z]{3,10})\s*[/.\- ]\s*\d{4}|"
+               r"\d{1,2}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*\d{2}\b")
+
+
+def _license_date(text: str | None, today: date | None = None) -> str | None:
+    """Como `parse_date`, más dd/mm/aa: el siglo es el que no deja la fecha en el futuro."""
+    if not text:
+        return None
+    if iso := parse_date(text):
+        return iso
+    if m := re.search(r"\b(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{2})\b", fold(text)):
+        today = today or date.today()
+        year = 2000 + int(m[3]) if 2000 + int(m[3]) <= today.year else 1900 + int(m[3])
+        try:
+            return date(year, int(m[2]), int(m[1])).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _license_number(page: OcrPage, curp: str | None) -> tuple[str | None, OcrLine | None]:
+    """Folio: la caja de arriba a la derecha que parece número de licencia; si no, la de la etiqueta FOLIO/No."""
+    def as_number(line: OcrLine) -> str | None:
+        if _license_date(line.text):  # "03/01/26" también tiene forma de folio
+            return None
+        compact = re.sub(r"[^A-Z0-9]", "", fold(line.text))
+        compact = re.sub(r"^(LICENCIA|FOLIO|NUMERO|NUM|NO)+", "", compact)
+        return compact if LICENSE_NUMBER_RE.match(compact) and compact != curp and not CURP_RE.match(compact) else None
+
+    # Diseño 2026: el número va arriba de la etiqueta "Licencia No." (a la derecha, sobre el QR).
+    label = find_label(page, r"LICENCIA\s*N[O0]\b|\bFOLIO\b|\bNO\.?\s*DE\s*LICENCIA|\bNUMERO\b")
+    if label is not None:
+        reach = 2.5 * max(label.height, 1)
+        around = [l for l in page.lines if l is not label and abs(l.cy - label.cy) < reach
+                  and min(l.x1, label.x1) - max(l.x0, label.x0) > 0]
+        for candidate in [label, *sorted(around, key=lambda l: abs(l.cy - label.cy)), value_near(page, label)]:
+            if candidate is not None and (number := as_number(candidate)):
+                return number, candidate
+    top_right = [l for l in page.lines if l.cy < 0.3 * page.height and l.x0 >= 0.4 * page.width and as_number(l)]
+    if top_right:
+        line = min(top_right, key=lambda l: (l.cy, -l.x1))
+        return as_number(line), line
+    # Sin etiqueta legible: una caja con la forma exacta del folio de la CDMX (letra + 8 dígitos).
+    exact = [l for l in page.sorted_lines() if re.fullmatch(r"[A-Z]\d{8}", re.sub(r"[^A-Z0-9]", "", fold(l.text)))]
+    if exact:
+        return re.sub(r"[^A-Z0-9]", "", fold(exact[0].text)), exact[0]
+    return None, None
+
+
+def _license_name(page: OcrPage, curp_line: OcrLine | None) -> tuple[str | None, list[OcrLine]]:
+    """Nombre completo: hasta 3 renglones solo de letras justo arriba de la CURP (debajo de la foto)."""
+    if curp_line is None:
+        label = find_label(page, r"^NOMBRE")
+        block = lines_between(page, label, None, max_lines=3) if label is not None else []
+    else:
+        skip = re.compile(_LICENSE_LABELS)
+        height = max(curp_line.height, 1)
+        center = (curp_line.x0 + curp_line.x1) / 2
+        above = sorted(
+            (l for l in page.lines if l.cy < curp_line.cy - 0.5 * height and abs((l.x0 + l.x1) / 2 - center) < 0.35 * page.width
+             and re.fullmatch(r"[A-Z ]{2,}", fold(l.text).strip()) and not skip.search(fold(l.text))),
+            key=lambda l: l.cy, reverse=True,
+        )
+        # Diseño 2026: la etiqueta "CURP" va en su propio renglón, entre el nombre y la CURP.
+        label = next((l for l in page.lines if fold(l.text).strip(" :") == "CURP"
+                      and curp_line.y0 - 3 * height < l.cy < curp_line.cy), None)
+        block, bottom = [], label.y0 if label is not None else curp_line.y0
+        for line in above:  # de abajo hacia arriba, mientras los renglones vayan pegados
+            if bottom - line.y1 > 2.5 * height or len(block) == 3:
+                break
+            block.append(line)
+            bottom = line.y0
+        block.reverse()
+    name = _clean_name(" ".join(l.text for l in block))
+    return name, block
+
+
+def _license_type(page: OcrPage) -> tuple[str | None, OcrLine | None]:
+    """'TIPO A' en una caja o la etiqueta TIPO con la letra grande a un lado o debajo."""
+    for line in page.sorted_lines():
+        if m := re.search(r"\bTIPO\s*:?\s*([A-E]\d?)\b", fold(line.text)):
+            return m[1], line
+    label = find_label(page, r"^TIPO\b(?!\s*DE\b)")  # no "TIPO DE SANGRE"
+    if label is None:
+        return None, None
+    reach = 4 * max(label.height, 1)
+    letters = [l for l in page.lines if l is not label and re.fullmatch(r"[A-E]\d?", fold(l.text).strip())
+               and abs(l.cy - label.cy) < reach and l.x1 > label.x0 - reach]
+    if not letters:
+        return None, None
+    best = min(letters, key=lambda l: abs(l.cy - label.cy) + abs(l.x0 - label.x1))
+    return fold(best.text).strip(), best
+
+
+def _antiquity(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    if iso := _license_date(raw):
+        return iso
+    if m := re.search(r"(\d{1,2})\s*ANOS?", fold(raw)):
+        return f"{int(m[1])} AÑOS"
+    return raw.strip() or None
+
+
+def parse_driver_license(page: OcrPage, min_confidence: float,
+                         image: "np.ndarray | None" = None) -> tuple[DriverLicenseData, list[str], dict]:
+    """Licencia de la CDMX (anverso) por anclas: título, CURP, PERMANENTE, TIPO y la posición del QR.
+
+    `image` es la imagen que leyó el OCR (mismas coordenadas que `page`); sin ella, QR y firma quedan en null.
+    """
+    track = _Tracker(min_confidence)
+    text = fold(page.full_text())
+
+    curps = _find_curps(page.sorted_lines())
+    curp, curp_line = curps[0] if curps else (None, None)
+    numero, numero_line = _license_number(page, curp)
+    nombre, name_lines = _license_name(page, curp_line)
+    tipo, tipo_line = _license_type(page)
+
+    expedicion_raw, exp_line = _label_value(page, r"EXPEDICION|EXPEDIDA|EXPEDIDO|FECHA DE EXP", _DATE_VALUE,
+                                            exclude=_LICENSE_LABELS)
+    antiguedad_raw, ant_line = _label_value(page, r"ANTIGUEDAD", rf"{_DATE_VALUE}|\d{{1,2}}\s*ANOS?",
+                                            exclude=_LICENSE_LABELS)
+    if "PERMANENTE" in text:
+        vigencia, vig_line = "PERMANENTE", find_label(page, r"PERMANENTE")
+    else:
+        vig_raw, vig_line = _label_value(page, r"VIGENCIA", _DATE_VALUE, exclude=_LICENSE_LABELS)
+        vigencia = _license_date(vig_raw)
+
+    for name, lines in (("numero_licencia", [numero_line]), ("nombre_completo", name_lines), ("curp", [curp_line]),
+                        ("tipo", [tipo_line]), ("fecha_expedicion", [exp_line]), ("antiguedad", [ant_line]),
+                        ("vigencia", [vig_line])):
+        track.use(name, *lines)
+
+    tiene_qr = tiene_firma = None
+    if image is not None:
+        from preprocess import detect_qr, detect_signature  # OpenCV: solo cuando hay imagen
+
+        tiene_qr = detect_qr(image)
+        tiene_firma = detect_signature(image, [(l.x0, l.y0, l.x1, l.y1) for l in page.lines])
+
+    data = DriverLicenseData(
+        illegible_fields=[],
+        documento=DOCUMENT_NAME if re.search(_LICENSE_TITLE, text) else None,
+        entidad=CDMX if "CIUDAD DE MEXICO" in text or re.search(r"\bCDMX\b", text) else None,
+        numero_licencia=numero,
+        tipo=tipo,
+        vigencia=vigencia,
+        nombre_completo=nombre,
+        curp=curp,
+        fecha_expedicion=_license_date(expedicion_raw),
+        antiguedad=_antiquity(antiguedad_raw),
+        tiene_qr=tiene_qr,
+        tiene_firma=tiene_firma,
+    )
+    # Estos datos siempre vienen impresos en la licencia: si no salieron, no se pudieron leer.
+    data.illegible_fields = [f for f in ("numero_licencia", "nombre_completo", "curp", "fecha_expedicion", "tipo")
+                             if getattr(data, f) is None]
+    anchors = {"curp": (curp_line.x0, curp_line.y0, curp_line.x1, curp_line.y1)} if curp_line is not None else {}
+    return data, track.low, anchors
+
+
 # --------------------------------------------------------------------------- entrada
 
 
-def parse_page(page: OcrPage, min_confidence: float = 0.8) -> ParsedDocument:
+def parse_page(page: OcrPage, min_confidence: float = 0.8, image: "np.ndarray | None" = None,
+               hint: DocumentType | None = None) -> ParsedDocument:
+    """`image`: la imagen que se le dio al OCR; solo la usa la licencia (QR y firma).
+
+    `hint`: tipo ya conocido por otra lectura (el título de la credencial leído en la foto completa
+    con varias credenciales). Solo se usa si este texto, solo, no alcanza para clasificar.
+    """
     mrz = find_mrz(page.rows())
     classification = classify(page, mrz)
+    if classification.document_type == DocumentType.DESCONOCIDO and hint is not None:
+        classification = classification.model_copy(update={
+            "document_type": hint, "side": "anverso",
+            "reason": "Tipo tomado del título leído en la foto completa (el recorte no lo deja leer)."})
+    if classification.document_type == DocumentType.LICENCIA_CONDUCIR:
+        data, low, anchors = parse_driver_license(page, min_confidence, image)
+        return ParsedDocument(classification, data, low, anchors)
     if classification.document_type == DocumentType.INE:
         data, low = parse_ine(page, classification.side, mrz, min_confidence)
     elif classification.document_type == DocumentType.PASAPORTE:

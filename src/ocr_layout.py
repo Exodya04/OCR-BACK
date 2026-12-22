@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,10 @@ class OcrPage:
     width: int
     height: int
     lines: list[OcrLine] = field(default_factory=list)
+    # Giro que aplicó el motor para enderezar la foto (0, 90, 180, 270) y la imagen ya enderezada:
+    # las cajas están en las coordenadas de esa imagen, no en las de la foto original.
+    angle: int = 0
+    image: Any = field(default=None, repr=False, compare=False)
 
     def sorted_lines(self) -> list[OcrLine]:
         """Orden de lectura: por renglón (y) y luego de izquierda a derecha."""

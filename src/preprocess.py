@@ -97,3 +97,73 @@ def check_quality(document: np.ndarray, *, max_glare_ratio: float, min_short_sid
     if short_side < min_short_side:
         reasons.append(f"Resolución insuficiente: el documento mide {short_side}px de lado corto (mín. {min_short_side}px).")
     return QualityReport(ok=not reasons, glare_ratio=round(glare_ratio, 4), short_side_px=short_side, reasons=reasons)
+
+
+# --------------------------------------------------------------------------- licencia: fondo, QR y firma
+
+def suppress_background_pattern(image: np.ndarray) -> np.ndarray:
+    """Aclara las grecas de color del fondo (rosa, morado, dorado, verde) antes del OCR.
+
+    Se lee solo el canal de brillo (V = el mayor de R, G y B): un color pastel tiene al menos un
+    canal alto y queda casi blanco; el texto, negro o gris, es oscuro en los tres y sigue oscuro.
+    Con una licencia real (dic-2026) esto leyó con confianza 0.97-1.00 las etiquetas, fechas y folio
+    de la zona de las grecas, que en color salían con 0.2-0.4. Se probó antes blanquear con una
+    máscara de color claro: se comía las etiquetas grises sobre el rosa.
+
+    Devuelve una imagen gris en 3 canales. Afecta también a la foto del titular, que el OCR no
+    necesita: úsese solo para leer, nunca para guardar ni mostrar la imagen.
+    """
+    return cv2.cvtColor(image.max(axis=2), cv2.COLOR_GRAY2BGR)
+
+
+Box = tuple[float, float, float, float]
+
+
+def detect_qr(image: np.ndarray, region: Box = (0.5, 0.6, 1.0, 1.0)) -> bool:
+    """¿Hay un código QR en la región (fracciones x0, y0, x1, y1 de la imagen; por omisión abajo a la derecha)?
+
+    Solo lo localiza: no lo decodifica, para no sacar más datos personales de los que se piden.
+    """
+    crop = _crop(image, region)
+    if crop.size == 0:
+        return False
+    # El detector es sensible a la escala: con la licencia leída a 2400 px el QR real se encontró
+    # siempre a media resolución y a veces a resolución completa (4 fotos, dic-2026).
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    scales = [gray, cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)]
+    for detector in (cv2.QRCodeDetector(), cv2.QRCodeDetectorAruco()):
+        for candidate in scales:
+            found, points = detector.detect(candidate)
+            if found and points is not None:
+                return True
+    return False
+
+
+def detect_signature(image: np.ndarray, text_boxes: list[Box], region: Box = (0.0, 0.72, 0.5, 1.0),
+                     *, min_ink_ratio: float = 0.004, min_span: float = 0.15) -> bool:
+    """¿Hay firma (trazo a mano) en la región, abajo a la izquierda por omisión?
+
+    Cuenta la tinta oscura que queda tras quitar las grecas y tapar las cajas de texto del OCR.
+    Pide un mínimo de tinta y que algún trazo abarque al menos `min_span` del ancho de la región:
+    así no cuentan los puntos sueltos ni una letra que el OCR no detectó.
+    TODO: verificar tipo — umbrales calibrados solo con imágenes sintéticas; revisar con licencias reales.
+    """
+    height, width = image.shape[:2]
+    x0, y0 = int(region[0] * width), int(region[1] * height)
+    crop = _crop(suppress_background_pattern(image), region)
+    if crop.size == 0:
+        return False
+    ink = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 110).astype(np.uint8)
+    for bx0, by0, bx1, by1 in text_boxes:
+        ink[max(int(by0) - y0, 0):max(int(by1) - y0, 0), max(int(bx0) - x0, 0):max(int(bx1) - x0, 0)] = 0
+    if ink.mean() < min_ink_ratio:
+        return False
+    ink = cv2.dilate(ink, np.ones((3, 3), np.uint8))  # une los cortes del trazo
+    count, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    return any(stats[i, cv2.CC_STAT_WIDTH] >= min_span * crop.shape[1] for i in range(1, count))
+
+
+def _crop(image: np.ndarray, region: Box) -> np.ndarray:
+    height, width = image.shape[:2]
+    x0, y0, x1, y1 = region
+    return image[int(y0 * height):int(y1 * height), int(x0 * width):int(x1 * width)]

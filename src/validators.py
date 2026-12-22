@@ -13,7 +13,8 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Literal
 
-from schemas import BirthCertificateData, INEData, PassportData
+from schemas import BirthCertificateData, DriverLicenseData, INEData, PassportData
+from schemas.driver_license import CDMX
 
 Severity = Literal["error", "warning"]
 
@@ -414,3 +415,61 @@ def validate_birth_certificate(data: BirthCertificateData, today: date | None = 
     if data.curp and data.curp in (data.progenitor_1_curp, data.progenitor_2_curp):
         issues.append(ValidationIssue("curp", "curp_repetida", "La CURP de la persona registrada es igual a la de un progenitor."))
     return issues
+
+
+# --------------------------------------------------------------------------- licencia para conducir
+
+# TODO: verificar tipo — formato del folio a confirmar con licencias reales: se aceptan 6-15
+# letras/dígitos con al menos 4 dígitos (cubre "A12345678", "CDMX0012345", etc.).
+LICENSE_NUMBER_RE = re.compile(r"^(?=(?:\D*\d){4})[A-Z0-9]{6,15}$")
+# Tipos de licencia de la CDMX: A (particular) a E; algunos llevan subtipo numérico ("E1").
+LICENSE_TYPE_RE = re.compile(r"^[A-E]\d?$")
+
+
+def validate_driver_license(data: DriverLicenseData, today: date | None = None) -> list[ValidationIssue]:
+    today = today or date.today()
+    issues: list[ValidationIssue] = []
+    issues += validate_curp(data.curp)
+    issues += _check_iso_date("fecha_expedicion", data.fecha_expedicion)
+
+    issued = parse_iso_date(data.fecha_expedicion)
+    if issued and issued > today:
+        issues.append(ValidationIssue("fecha_expedicion", "fecha_futura", "La fecha de expedición está en el futuro."))
+    if issued and data.curp and CURP_RE.match(data.curp):
+        born = parse_iso_date(_curp_birth_iso(data.curp))
+        if born and issued < born:
+            issues.append(ValidationIssue("fecha_expedicion", "fechas_incoherentes",
+                                          "La licencia se expidió antes de la fecha de nacimiento de la CURP."))
+
+    if data.numero_licencia is not None and not LICENSE_NUMBER_RE.match(data.numero_licencia):
+        issues.append(ValidationIssue("numero_licencia", "folio_formato",
+                                      f"'{data.numero_licencia}' no parece un número de licencia.", "warning"))
+    if data.tipo is not None and not LICENSE_TYPE_RE.match(data.tipo):
+        issues.append(ValidationIssue("tipo", "tipo_formato", f"Tipo de licencia desconocido: '{data.tipo}'.", "warning"))
+
+    if data.vigencia is not None and data.vigencia != "PERMANENTE":
+        expiry = parse_iso_date(data.vigencia)
+        if expiry is None:
+            issues.append(ValidationIssue("vigencia", "vigencia_formato",
+                                          f"La vigencia debe ser 'PERMANENTE' o una fecha YYYY-MM-DD, no '{data.vigencia}'."))
+        elif expiry < today:
+            issues.append(ValidationIssue("vigencia", "documento_vencido", f"La licencia venció el {expiry.isoformat()}."))
+
+    if data.entidad is not None and data.entidad != CDMX:
+        issues.append(ValidationIssue("entidad", "entidad_no_soportada",
+                                      f"Licencia de {data.entidad}: las reglas están hechas para la de la CDMX; revisar.",
+                                      "warning"))
+    if data.tiene_qr is False:
+        issues.append(ValidationIssue("tiene_qr", "qr_no_detectado", "No se encontró el código QR (abajo a la derecha).", "warning"))
+    # Sin aviso por la firma: la licencia real del diseño 2026 no la trae en el frente (lleva el
+    # escudo en esa esquina); `tiene_firma` queda solo como dato.
+    return issues
+
+
+def _curp_birth_iso(curp: str) -> str | None:
+    """Fecha de nacimiento de la CURP (AAMMDD); el siglo sale del carácter 17 (dígito = 1900s, letra = 2000s)."""
+    century = 1900 if curp[16].isdigit() else 2000
+    try:
+        return date(century + int(curp[4:6]), int(curp[6:8]), int(curp[8:10])).isoformat()
+    except ValueError:
+        return None
