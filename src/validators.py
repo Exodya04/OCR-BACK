@@ -241,6 +241,23 @@ def _mrz_names(line1: str) -> tuple[str, str]:
     return clean(surnames), clean(given)
 
 
+def _filler_misread(field: str, surnames: str | None, given: str | None) -> bool:
+    """¿El campo de nombre de la MRZ es el impreso salvo un '<' que el OCR leyó como letra?
+
+    Caso real: '...APELLIDO<<NOMBRE' leído como '...APELLIDOS<NOMBRE'. El nombre de la MRZ no
+    tiene dígito de control, así que solo se perdona esa diferencia: una, y en un relleno.
+    """
+    if not surnames or not given:
+        return False
+    for s in _mrz_name_variants(surnames):
+        for g in _mrz_name_variants(given):
+            expected = (s.replace(" ", "<") + "<<" + g.replace(" ", "<")).ljust(len(field), "<")[:len(field)]
+            diffs = [i for i, (a, b) in enumerate(zip(expected, field)) if a != b]
+            if len(diffs) == 1 and expected[diffs[0]] == "<":
+                return True
+    return False
+
+
 def _names_match(printed: str | None, mrz_value: str, *, truncated: bool) -> bool | None:
     """True/False si se pudo comparar; None si falta alguno de los dos."""
     if not printed or not mrz_value:
@@ -344,6 +361,15 @@ def validate_passport(data: PassportData, today: date | None = None) -> list[Val
 
     truncated = line1[43] != "<"  # sin relleno al final: el nombre no cupo y se abrevió
     mrz_surnames, mrz_given = _mrz_names(line1)
+    if truncated and "<<" not in line1[5:]:
+        # Nombre largo truncado sin el '<<' que separa apellidos de nombres (la abreviación o el OCR
+        # se lo comió): la MRZ solo trae "APELLIDOS NOMBRE...", así que se compara el nombre completo.
+        full = " ".join(part for part in (data.apellidos, data.nombres) if part)
+        if _names_match(full, mrz_surnames, truncated=True) is False \
+                and not _filler_misread(line1[5:44], data.apellidos, data.nombres):
+            issues.append(ValidationIssue("apellidos", "mrz_vs_visual",
+                                          f"El nombre no coincide con la MRZ ('{mrz_surnames}').", "warning"))
+        mrz_surnames = mrz_given = ""   # ya comparado: no repetir por campo
     for field, printed, mrz_value in (("apellidos", data.apellidos, mrz_surnames), ("nombres", data.nombres, mrz_given)):
         if _names_match(printed, mrz_value, truncated=truncated) is False:
             issues.append(ValidationIssue(field, "mrz_vs_visual", f"No coincide con la MRZ ('{mrz_value}').", "warning"))

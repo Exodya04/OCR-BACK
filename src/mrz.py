@@ -28,7 +28,9 @@ _AMBIGUOUS = {"0": "O", "O": "0", "1": "I", "I": "1", "5": "S", "S": "5", "8": "
 def normalize_mrz_text(text: str) -> str:
     """Mayúsculas, sin espacios y con los rellenos que el OCR suele confundir convertidos a '<'."""
     text = text.upper().replace(" ", "")
-    text = re.sub(r"[«‹<\[\]{}(]", "<", text)
+    # Signos que el OCR pone en lugar de un '<' del relleno. Se convierten, no se borran: borrar
+    # uno recorre la línea y deja los dígitos de control fuera de su posición.
+    text = re.sub(r"[«‹<\[\]{}()*^~+=]", "<", text)
     text = re.sub(r"[^A-Z0-9<]", "", text)
     # Una 'K' entre dos '<' casi siempre es otro '<' mal leído.
     return re.sub(r"(?<=<)K(?=<)", "<", re.sub(r"(?<=<)K(?=<)", "<", text))
