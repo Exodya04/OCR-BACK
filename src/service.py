@@ -22,10 +22,18 @@ from validators import ValidationIssue
 Status = Literal["ok", "con_observaciones", "rechazado"]
 
 
+# Campos que describen la lectura, no datos de la persona: no cuentan como "datos leídos".
+_META_FIELDS = {"illegible_fields", "side"}
+# Por debajo de esto la foto no se da por buena aunque se haya reconocido el tipo. Las lecturas
+# reales más pobres de `samples/` traen 6-8 (pasaportes con la MRZ cortada, reverso de INE); una
+# credencial lejana que solo dejó reconocer "INE" trae 0 y salía como "Datos leídos".
+MIN_DATA_FIELDS = 3
+
+
 def _filled(data: ExtractionBase | None) -> int:
     if data is None:
         return 0
-    return sum(v not in (None, "", []) for k, v in data.model_dump().items() if k != "illegible_fields")
+    return sum(v not in (None, "", []) for k, v in data.model_dump().items() if k not in _META_FIELDS)
 
 
 def _control_verified(result: "ProcessResult") -> bool:
@@ -188,6 +196,13 @@ class DocumentService:
             return ProcessResult(status="rechazado", message=f"Documento no soportado: {classification.reason}", **base)
         if not classification.is_legible or data is None:
             return ProcessResult(status="rechazado", message=f"Documento ilegible: {classification.reason}", **base)
+        if _filled(data) < MIN_DATA_FIELDS:
+            return ProcessResult(
+                status="rechazado",
+                message=(f"Datos insuficientes: solo se leyeron {_filled(data)} campos (mín. {MIN_DATA_FIELDS}). "
+                         "El documento probablemente se ve pequeño o lejos en la foto."),
+                **base,
+            )
 
         issues = spec.validate(data) + extra_issues
         has_errors = any(issue.severity == "error" for issue in issues)

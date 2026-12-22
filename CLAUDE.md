@@ -31,6 +31,9 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
    El acta se lee por regiones: persona registrada arriba de "Datos de filiación" y un bloque por progenitor
    (apilados o en dos columnas), para no mezclar las CURP de los padres con la del registrado.
 5. `validators.validate_<tipo>` + avisos `ocr_baja_confianza` para campos leídos con confianza < `OCR_MIN_CONFIDENCE`.
+   Antes, en `_finish` (los dos motores): con menos de `MIN_DATA_FIELDS` (3) datos leídos se rechaza con
+   "Datos insuficientes…", aunque se haya reconocido el tipo (`side` e `illegible_fields` no cuentan). Antes, una
+   credencial lejana en una foto de webcam salía como "Datos leídos" sin ningún dato.
 
 **Validación por documento:**
 - Pasaporte: vigencia y orden de fechas; CURP (si la trae) contra nacimiento, sexo y el número personal de la MRZ;
@@ -65,7 +68,16 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 | `npm run dev:movil` | Igual, pero en la red local con HTTPS autofirmado: la cámara solo funciona en HTTPS o localhost. |
 | `npm run build` | Compila a `web/dist`; FastAPI la sirve en `/` si la carpeta existe (mismo origen, sin CORS). |
 
-- Pantallas: `StartView` → `CameraView` (getUserMedia, guía ISO ID-1) → `ProcessingView` → `ResultView`. Estado en `App.vue`.
+- Pantallas: `StartView` → `CameraView` (getUserMedia) → `ProcessingView` → `ResultView`. Estado en `App.vue`.
+- Cámara: caja centrada (máx. 880 px de ancho) con la proporción real del video, entre el aviso y los controles; no
+  ocupa toda la página. El área que se escanea es la imagen completa (las esquinas marcan sus bordes), que es
+  justo lo que se envía. Hubo una guía interior más chica: en computadora obligaba a pegar la credencial a la
+  webcam (foco fijo) y se descartó a petición del usuario (dic-2026).
+- Semáforo en vivo (`frameQuality.ts` + `useFrameQuality.ts`): ~6 veces por segundo mide el cuadro completo (nitidez =
+  varianza del Laplaciano a 800 px máx. sin ampliar, movimiento, reflejo, luz) y colorea esquinas, aviso y botón.
+  No dispara sola: sin guía no sabe si hay un documento enfrente (una escena nítida vacía saldría en verde); el
+  servidor rechaza las fotos sin datos. Umbrales calibrados con `samples/` desenfocadas (dic-2026) sobre el documento
+  recortado; con fondo, movimiento y acta faltan revisarse con la cámara real: `?calidad` muestra las medidas.
 - "Elegir foto o PDF" acepta PDF (actas): se envía tal cual y las vistas muestran una hoja genérica en lugar de la foto.
 - Campos por tipo de documento en `src/fields.ts` (`INE_FIELDS`, `PASSPORT_FIELDS`, `BIRTH_CERTIFICATE_FIELDS`).
 - Privacidad: foto y datos solo en memoria; el service worker precachea solo la app y nunca `/v1`.

@@ -142,6 +142,20 @@ async def test_pdf_is_rendered_and_processed():
     assert result.quality["document_cropped"] is False
 
 
+async def test_recognized_type_without_data_is_rejected():
+    # Credencial lejana en una foto de webcam: se alcanza a leer "INE" pero ningún dato.
+    from test_ocr_parsers import box
+
+    page = OcrPage(width=1600, height=1000, lines=[
+        box("INSTITUTO NACIONAL ELECTORAL", 700, 450, 200), box("LAPTOP", 100, 100),
+        box("TECLADO", 100, 800), box("VENTANA", 1300, 100), box("MESA", 1300, 800),
+    ])
+    result = await DocumentService(SETTINGS, ocr_engine=FakeEngine(page)).process(_sharp_card())
+    assert result.classification.document_type.value == "ine"
+    assert result.status == "rechazado"
+    assert result.message.startswith("Datos insuficientes")
+
+
 async def test_low_confidence_becomes_warning():
     engine = FakeEngine(ine_front_page(name_conf=0.3))
     result = await DocumentService(SETTINGS, ocr_engine=engine).process(_sharp_card())
