@@ -26,7 +26,13 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
 3. `ocr_engine.PaddleOcrEngine.read` → `ocr_layout.OcrPage` (texto + confianza + caja por renglón). PaddleOCR
    endereza la foto (`use_doc_orientation_classify`) y da las cajas sobre la imagen ya girada: `OcrPage.angle` y
    `OcrPage.image` guardan ese giro y esa imagen (BGR), para que QR, firma y recortes usen las mismas coordenadas.
-   Así una licencia tomada en horizontal se lee igual que en vertical. Páginas verticales y PDF se leen a 2400 px;
+   Así una licencia tomada en horizontal se lee igual que en vertical. Ese giro solo es de 90°: la inclinación
+   fina se mide con el polígono de cada renglón (`OcrLine.angle`, `OcrPage.skew` = mediana de los renglones
+   largos) y, desde `SKEW_CORRECT_MIN` (1.5°), `service._process_image` gira la imagen completa
+   (`preprocess.rotate_image`) y la vuelve a leer; `quality.skew_corrected` dice cuánto. Sin eso los parsers, que
+   ubican valores por posición, toman el renglón vecino (medido: a 10° salían resultados "ok" con datos
+   cruzados). Si tras enderezar sigue más inclinado que `SKEW_MAX_OK` (3°), el aviso `texto_inclinado` impide
+   el "ok". Cada recorte de varias credenciales se mide y endereza por separado. Páginas verticales y PDF se leen a 2400 px;
    si la imagen era chica y esa lectura no verifica sus datos de control, se relee a 1600 y se queda la mejor
    (ampliada ~3x, PaddleOCR llegó a voltear la MRZ de un pasaporte escaneado). La licencia no usa esa relectura:
    se lee otra vez, enderezada, con `preprocess.suppress_background_pattern` (canal de brillo: los colores pastel
@@ -146,7 +152,8 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
   (`ocr_parsers._license_date`), etiqueta "CURP" en su renglón, folio letra + 8 dígitos arriba de "Licencia No.",
   "TIPO DE SANGRE" no es la etiqueta del tipo, QR abajo a la derecha (OpenCV lo encuentra a media resolución).
   Licencias de otros estados se clasifican igual pero salen con el aviso `entidad_no_soportada`.
-- Varias credenciales: todas deben tener el mismo giro (se endereza la foto completa), el reverso de la INE (sin
+- Varias credenciales: todas deben tener el mismo giro de 90° (se endereza la foto completa; la inclinación fina
+  sí se corrige por recorte, aunque el recorte inicial es un rectángulo recto), el reverso de la INE (sin
   título) no se separa, y un pasaporte o acta junto a credenciales no se separa.
 - Modo Claude: `claude-opus-5-5`, `effort` configurable; no enviar `temperature`, `budget_tokens` ni `thinking: disabled`.
 - Código, comentarios y mensajes en español.

@@ -16,6 +16,17 @@ class OcrLine:
     y0: float
     x1: float
     y1: float
+    # Inclinación del renglón en grados (0 = horizontal; positivo = baja hacia la derecha).
+    # La caja x0..y1 es recta; el ángulo sale del polígono que da el detector.
+    angle: float = 0.0
+    # Largo / grosor del polígono (0.0 si el motor no da polígono: entonces se usa la caja recta).
+    elongation: float = 0.0
+
+    @property
+    def is_long(self) -> bool:
+        """Renglón al menos 2.5 veces más largo que alto: su ángulo es confiable (en uno corto es ruido)."""
+        ratio = self.elongation or (self.x1 - self.x0) / max(self.height, 1)
+        return ratio >= 2.5
 
     @property
     def cy(self) -> float:
@@ -35,6 +46,18 @@ class OcrPage:
     # las cajas están en las coordenadas de esa imagen, no en las de la foto original.
     angle: int = 0
     image: Any = field(default=None, repr=False, compare=False)
+
+    def skew(self) -> float:
+        """Inclinación del texto de la página: mediana del ángulo de los renglones largos.
+
+        Solo cuentan renglones largos (`OcrLine.is_long`) con confianza aceptable. Con menos de 3
+        no se estima (0.0).
+        """
+        angles = sorted(l.angle for l in self.lines if l.is_long and l.confidence >= 0.5)
+        if len(angles) < 3:
+            return 0.0
+        mid = len(angles) // 2
+        return angles[mid] if len(angles) % 2 else (angles[mid - 1] + angles[mid]) / 2
 
     def sorted_lines(self) -> list[OcrLine]:
         """Orden de lectura: por renglón (y) y luego de izquierda a derecha."""

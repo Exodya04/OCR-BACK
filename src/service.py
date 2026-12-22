@@ -30,6 +30,14 @@ _META_FIELDS = {"illegible_fields", "side", "documento", "entidad", "tiene_qr", 
 # credencial lejana que solo dejó reconocer "INE" trae 0 y salía como "Datos leídos".
 MIN_DATA_FIELDS = 3
 
+# Enderezado fino (el motor ya corrige 90/180/270°). Con el texto inclinado los renglones se
+# cruzan y los parsers, que ubican valores por posición, toman el renglón vecino: medido en
+# samples/, a 5° ya se perdían campos y a 10° algunos salían "ok" con datos de otro renglón.
+# Desde SKEW_CORRECT_MIN se gira la imagen y se vuelve a leer; si tras eso el texto sigue más
+# inclinado que SKEW_MAX_OK, el resultado no puede quedar "ok".
+SKEW_CORRECT_MIN = 1.5
+SKEW_MAX_OK = 3.0
+
 
 def _filled(data: ExtractionBase | None) -> int:
     if data is None:
@@ -174,7 +182,7 @@ class DocumentService:
         busca otro contorno (dentro del plástico encontraría la foto del titular).
         """
         from ocr_parsers import parse_page
-        from preprocess import check_quality, crop_document, resize_for_ocr, suppress_background_pattern
+        from preprocess import check_quality, crop_document, resize_for_ocr, rotate_image
 
         # Un PDF ya es una página plana: recortarla podría quedarse con un recuadro interno.
         document, cropped = (image, card_crop) if from_pdf or card_crop else crop_document(image)
@@ -192,7 +200,16 @@ class DocumentService:
         # Páginas verticales y PDF se leen más grandes (letra chica).
         portrait = document.shape[0] > document.shape[1]
         large = from_pdf or portrait
-        page = self.ocr_engine.read(resize_for_ocr(document, target_long_side=2400 if large else 1600))
+        target = 2400 if large else 1600
+        page = self.ocr_engine.read(resize_for_ocr(document, target_long_side=target))
+        skew = page.skew()
+        if abs(skew) >= SKEW_CORRECT_MIN:
+            # Se gira la imagen completa (no solo la leída) para que los recortes por credencial y
+            # la segunda lectura de la licencia partan ya del texto derecho. Los giros de 90° del
+            # motor y este se pueden aplicar en cualquier orden: el ángulo medido sirve tal cual.
+            document = rotate_image(document, skew)
+            page = self.ocr_engine.read(resize_for_ocr(document, target_long_side=target))
+        quality_info["skew_corrected"] = round(skew, 1) if abs(skew) >= SKEW_CORRECT_MIN else 0.0
 
         if split:
             from cards import card_regions, crop_cards
@@ -227,6 +244,11 @@ class DocumentService:
             ValidationIssue(field, "ocr_baja_confianza", "Lectura con confianza baja; revisar manualmente.", "warning")
             for field in parsed.low_confidence_fields
         ]
+        if abs(residual := page.skew()) > SKEW_MAX_OK:
+            extra.append(ValidationIssue(
+                "documento", "texto_inclinado",
+                f"El texto quedó inclinado ({abs(residual):.0f}°) y algunos datos pueden venir del renglón "
+                "vecino; revisar o tomar la foto derecha.", "warning"))
         if not glare_reasons:
             return self._finish("ocr", blur, parsed.classification, parsed.data, extra, quality_info)
 

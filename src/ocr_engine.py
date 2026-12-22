@@ -21,6 +21,28 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("DISABLE_MODEL_SOURCE_CHECK", "True")
 
 
+def polygon_geometry(poly: object) -> tuple[float, float]:
+    """(inclinación en grados -90..90 del lado largo, lado largo / lado corto) de un polígono de 4 puntos.
+
+    Sin polígono válido: (0.0, 0.0). La proporción se toma del polígono y no de la caja recta,
+    porque la caja de un renglón inclinado 20° ya no se ve alargada.
+    """
+    if poly is None:
+        return 0.0, 0.0
+    points = np.asarray(poly, dtype=float)
+    if points.shape != (4, 2):
+        return 0.0, 0.0
+    first, second = points[1] - points[0], points[2] - points[1]
+    long_edge, short_edge = (first, second) if np.hypot(*first) >= np.hypot(*second) else (second, first)
+    angle = float(np.degrees(np.arctan2(long_edge[1], long_edge[0])))
+    elongation = float(np.hypot(*long_edge) / max(np.hypot(*short_edge), 1e-6))
+    return (angle + 90) % 180 - 90, elongation
+
+
+def polygon_angle(poly: object) -> float:
+    return polygon_geometry(poly)[0]
+
+
 class OcrEngine(Protocol):
     def read(self, image: np.ndarray) -> OcrPage: ...
 
@@ -76,10 +98,15 @@ class PaddleOcrEngine:
             texts = result["rec_texts"]
             scores = result["rec_scores"]
             boxes = result["rec_boxes"]   # [x_min, y_min, x_max, y_max] por renglón
-            for text, score, box in zip(texts, scores, boxes):
+            polys = result.get("rec_polys") if hasattr(result, "get") else None
+            if polys is None or len(polys) != len(boxes):
+                polys = [None] * len(boxes)
+            for text, score, box, poly in zip(texts, scores, boxes, polys):
                 if not str(text).strip():
                     continue
                 x0, y0, x1, y1 = (float(v) for v in box)
-                page.lines.append(OcrLine(text=str(text), confidence=float(score), x0=x0, y0=y0, x1=x1, y1=y1))
+                angle, elongation = polygon_geometry(poly)
+                page.lines.append(OcrLine(text=str(text), confidence=float(score), x0=x0, y0=y0, x1=x1, y1=y1,
+                                          angle=angle, elongation=elongation))
         logger.debug("PaddleOCR leyó %d renglones", len(page.lines))
         return page

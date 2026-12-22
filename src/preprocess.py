@@ -71,6 +71,21 @@ def resize_for_ocr(image: np.ndarray, target_long_side: int = 1600) -> np.ndarra
     return cv2.resize(image, None, fx=scale, fy=scale, interpolation=interpolation)
 
 
+def rotate_image(image: np.ndarray, angle: float) -> np.ndarray:
+    """Gira `angle` grados (positivo = contra las manecillas) sin recortar las esquinas.
+
+    El lienzo crece para que quepa todo; el borde nuevo repite el de la foto para no crear
+    un contorno falso que confunda al recorte o al OCR.
+    """
+    height, width = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w, new_h = int(round(height * sin + width * cos)), int(round(height * cos + width * sin))
+    matrix[0, 2] += new_w / 2 - width / 2
+    matrix[1, 2] += new_h / 2 - height / 2
+    return cv2.warpAffine(image, matrix, (new_w, new_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
 @dataclass(frozen=True)
 class QualityReport:
     ok: bool
