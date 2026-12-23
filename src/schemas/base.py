@@ -15,6 +15,7 @@ class DocumentType(str, Enum):
     PASAPORTE = "pasaporte"
     ACTA_NACIMIENTO = "acta_nacimiento"
     ACTA_DEFUNCION = "acta_defuncion"
+    CARATULA_BANCARIA = "caratula_bancaria"
     LICENCIA_CONDUCIR = "licencia_conducir"
     DESCONOCIDO = "desconocido"
 

@@ -78,15 +78,16 @@ class ProcessResult(BaseModel):
 
 ProcessResult.model_rebuild()
 
-# Documentos en papel: sin datos de control que verificar y con fondo blanco (el detector de
-# reflejos lo confunde con brillo).
-PAPER_TYPES = frozenset({DocumentType.ACTA_NACIMIENTO, DocumentType.ACTA_DEFUNCION})
+# Documentos en papel: fondo blanco que el detector de reflejos confunde con brillo (no se rechazan
+# por reflejo) y letra chica (no se intenta la relectura a 1600 px de las credenciales).
+PAPER_TYPES = frozenset({DocumentType.ACTA_NACIMIENTO, DocumentType.ACTA_DEFUNCION, DocumentType.CARATULA_BANCARIA})
 
 _DOCUMENT_NAMES = {
     DocumentType.INE: ("INE", "INE"),
     DocumentType.PASAPORTE: ("pasaporte", "pasaportes"),
     DocumentType.ACTA_NACIMIENTO: ("acta de nacimiento", "actas de nacimiento"),
     DocumentType.ACTA_DEFUNCION: ("acta de defunción", "actas de defunción"),
+    DocumentType.CARATULA_BANCARIA: ("carátula bancaria", "carátulas bancarias"),
     DocumentType.LICENCIA_CONDUCIR: ("licencia para conducir", "licencias para conducir"),
 }
 

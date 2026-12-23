@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from mrz import MRZResult, find_mrz
 from ocr_layout import OcrLine, OcrPage, find_label, fold, lines_between, text_after_label, value_near
 from schemas import (
+    BankStatementData,
     BirthCertificateData,
     DeathCertificateData,
     DocumentClassification,
@@ -24,7 +25,7 @@ from schemas import (
     PassportData,
 )
 from schemas.driver_license import CDMX, DOCUMENT_NAME
-from validators import CURP_RE, LICENSE_NUMBER_RE, curp_check_digit
+from validators import BANK_CODES, CURP_RE, LICENSE_NUMBER_RE, clabe_check_digit, curp_check_digit
 
 if TYPE_CHECKING:
     import numpy as np
@@ -62,6 +63,10 @@ _DEATH_KEYS = ("ACTA DE DEFUNCION", "FALLECID", "FINADO", "DATOS DE LA DEFUNCION
 _BIRTH_ONLY_KEYS = ("ACTA DE NACIMIENTO", "DATOS DE FILIACION", "PERSONA REGISTRADA")
 
 
+_BANK_KEYS = ("CLABE", "INTERBANCARIA", "ESTADO DE CUENTA", "NUMERO DE CUENTA", "NO. DE CUENTA", "SUCURSAL",
+              "SALDO", "TITULAR", "MOVIMIENTOS")
+
+
 _LICENSE_TITLE = r"LICENCIA\s*(?:PARA|DE)?\s*CONDUCIR"
 _LICENSE_KEYS = ("PERMANENTE", "CAPITAL DE LA TRANSFORMACION", "CIUDAD DE MEXICO")
 
@@ -71,6 +76,9 @@ def classify(page: OcrPage, mrz: MRZResult | None) -> DocumentClassification:
     ine_score = sum(key in text for key in _INE_KEYS) +(2 if mrz and mrz.format == "TD1" and mrz.issuing_state == "MEX" else 0)
     passport_score = sum(key in text for key in _PASSPORT_KEYS) + (2 if mrz and mrz.format == "TD3" else 0)
     acta_score = sum(key in text for key in _ACTA_KEYS + _DEATH_KEYS)
+    # Una CLABE con su dígito de control es la señal más fuerte; el nombre del banco suma uno.
+    bank_score = (sum(key in text for key in _BANK_KEYS) + (3 if find_clabe(page)[2] else 0)
+                  + any(alias in text for _, aliases in BANK_CODES.values() for alias in aliases))
     # El título es obligatorio: "CIUDAD DE MEXICO" o "PERMANENTE" solos también salen en un domicilio o un acta.
     license_title = bool(re.search(_LICENSE_TITLE, text))
     license_score = (2 + sum(key in text for key in _LICENSE_KEYS) + bool(re.search(r"\bTIPO\s*[A-E]\b", text))
@@ -78,9 +86,12 @@ def classify(page: OcrPage, mrz: MRZResult | None) -> DocumentClassification:
     mean_conf = sum(l.confidence for l in page.lines) / len(page.lines) if page.lines else 0.0
     legible = mean_conf >= 0.6 and len(page.lines) >= 5
 
+    if bank_score >= 3 and bank_score > max(ine_score, passport_score, acta_score, license_score):
+        return DocumentClassification(document_type=DocumentType.CARATULA_BANCARIA, side="no_aplica",
+                                      is_legible=legible, reason=f"Textos de carátula bancaria (puntaje {bank_score}).")
     if ine_score == 0 and passport_score == 0 and acta_score == 0 and license_score == 0:
         return DocumentClassification(document_type=DocumentType.DESCONOCIDO, side="no_aplica", is_legible=legible,
-                                      reason="No se encontraron textos de INE, pasaporte, acta ni licencia.")
+                                      reason="No se encontraron textos de INE, pasaporte, acta, licencia ni carátula bancaria.")
     if license_score > max(ine_score, passport_score, acta_score):
         return DocumentClassification(document_type=DocumentType.LICENCIA_CONDUCIR, side="anverso", is_legible=legible,
                                       reason=f"Textos de licencia para conducir (puntaje {license_score}).")
@@ -636,6 +647,143 @@ def parse_death_certificate(page: OcrPage, min_confidence: float) -> tuple[Death
     return data, track.low
 
 
+# --------------------------------------------------------------------------- carátula bancaria
+
+_CLABE_CHUNK = re.compile(r"(?:[0-9OQDILSBZG][\s-]?){18,}")
+_RFC_CANDIDATE = re.compile(r"\b([A-Z&]{3,4})[\s-]?([0-9OQDILSBZG]{6})[\s-]?([A-Z0-9]{3})\b")
+_RFC_LABEL = r"R\.?\s?F\.?\s?C\b"
+# El banco también imprime su RFC (persona moral) junto a su razón social.
+_BANK_OWN = re.compile(r"S\.?\s?A\.?\b|INSTITUCION|BANCA MULTIPLE|GRUPO FINANCIERO|SOCIEDAD ANONIMA")
+_BANK_LABELS = (r"CLABE|INTERBANCARIA|CUENTA|R\.?\s?F\.?\s?C|TITULAR|CLIENTE|NOMBRE|SUCURSAL|SALDO|FECHA|PERIODO|"
+                r"MONEDA|PRODUCTO|DOMICILIO|PAGINA|ESTADO DE")
+_CREDIT_KEYS = ("TARJETA DE CREDITO", "LIMITE DE CREDITO", "PAGO MINIMO", "PAGO PARA NO GENERAR INTERESES")
+_DEBIT_KEYS = ("DEBITO", "CHEQUES", "AHORRO", "NOMINA")
+
+
+def find_clabe(page: OcrPage) -> tuple[str | None, OcrLine | None, bool]:
+    """(CLABE, caja, dígito de control correcto). Prefiere la que cuadra y está junto a la etiqueta "CLABE".
+
+    Corrige O/0, I/1, S/5… solo en tramos con al menos 14 dígitos reales, para no convertir palabras.
+    """
+    label = find_label(page, r"CLABE")
+    near = {id(label), id(value_near(page, label, below=False)), id(value_near(page, label, right=False))} if label else set()
+    best: tuple[int, str, OcrLine, bool] | None = None
+    for line in page.sorted_lines():
+        for chunk in _CLABE_CHUNK.findall(fold(line.text)):
+            if sum(c.isdigit() for c in chunk) < 14:
+                continue
+            digits = re.sub(r"[\s-]", "", chunk).translate(_TO_DIGIT)
+            windows = [digits[i:i + 18] for i in range(len(digits) - 17)]
+            valid = next((w for w in windows if clabe_check_digit(w[:17]) == int(w[17])), None)
+            score = (2 if valid else 0) + (1 if id(line) in near else 0)
+            if best is None or score > best[0]:
+                best = (score, valid or windows[0], line, valid is not None)
+    return (best[1], best[2], best[3]) if best else (None, None, False)
+
+
+def _find_rfc(page: OcrPage) -> tuple[str | None, OcrLine | None]:
+    """El RFC del titular: junto a la etiqueta "RFC" y lejos de la razón social del banco; si no, el de persona física."""
+    labels = [l for l in page.sorted_lines() if re.search(_RFC_LABEL, fold(l.text))]
+    labeled = {id(l) for l in labels} | {id(value_near(page, l, below=False, exclude=_BANK_LABELS)) for l in labels} \
+        | {id(value_near(page, l, right=False, exclude=_BANK_LABELS)) for l in labels}
+    best: tuple[int, str, OcrLine] | None = None
+    for line in page.sorted_lines():
+        text = fold(line.text)
+        for m in _RFC_CANDIDATE.finditer(text):
+            digits = m[2].translate(_TO_DIGIT)
+            if sum(c.isdigit() for c in m[2]) < 4 or not digits.isdigit():
+                continue
+            rfc = m[1] + digits + m[3]
+            score = (3 if id(line) in labeled else 0) + (1 if len(rfc) == 13 else 0) - (4 if _BANK_OWN.search(text) else 0)
+            if best is None or score > best[0]:
+                best = (score, rfc, line)
+    return (best[1], best[2]) if best and best[0] >= 0 else (None, None)
+
+
+_NOT_A_PERSON = re.compile(r"\bBANCO\b|\bBANK\b|FINANCIER|\bCAJA\b|\bSOFOM\b")
+_ADDRESS_HINT = re.compile(r"\d|\bCALLE\b|\bAV\b|AVENIDA|\bCOL\b|COLONIA|\bC\.?P\b|MANZANA|LOTE")
+
+
+def _unlabeled_holder(page: OcrPage) -> OcrLine | None:
+    """Los estados de cuenta imprimen el nombre sin etiqueta, arriba a la izquierda y encima del domicilio."""
+    lines = page.sorted_lines()
+    aliases = [a for _, names in BANK_CODES.values() for a in names]
+    # La razón social del banco ("BANCO X, S.A., INSTITUCIÓN…") repite su nombre: ese no es el titular.
+    legal = [fold(l.text) for l in lines if _BANK_OWN.search(fold(l.text))]
+    for line in lines:
+        text = fold(line.text).strip()
+        if line.cy > 0.45 * page.height:
+            break
+        words = text.split()
+        if not (2 <= len(words) <= 6) or not re.fullmatch(r"[A-Z .]+", text) or re.search(_BANK_LABELS, text) \
+                or _BANK_OWN.search(text) or any(a in text for a in aliases) or _NOT_A_PERSON.search(text) \
+                or any(text in l for l in legal):
+            continue
+        tol = max(line.height, 1)
+        below = [l for l in lines if 0 <= l.y0 - line.y1 < 2.5 * tol and abs(l.x0 - line.x0) < 3 * tol]
+        if below and _ADDRESS_HINT.search(fold(below[0].text)) and not _BANK_OWN.search(fold(below[0].text)):
+            return line
+    return None
+
+
+def parse_bank_statement(page: OcrPage, min_confidence: float) -> tuple[BankStatementData, list[str]]:
+    track = _Tracker(min_confidence)
+    illegible: list[str] = []
+    text = fold(page.full_text())
+
+    clabe, clabe_line, clabe_ok = find_clabe(page)
+    track.use("clabe", clabe_line)
+    if clabe_line is not None and not clabe_ok:
+        illegible.append("clabe")
+    rfc, rfc_line = _find_rfc(page)
+    track.use("rfc", rfc_line)
+
+    banco = next((short for _, (short, aliases) in BANK_CODES.items() if any(a in text for a in aliases)), None)
+    titular_raw, titular_line = _label_value(
+        page, r"NOMBRE DEL (?:CLIENTE|TITULAR)|\bTITULAR\b|\bCLIENTE\b|\bNOMBRE\b", r"[A-Z][A-Z .]{4,}", exclude=_BANK_LABELS)
+    titular = _clean_name(titular_raw)
+    if titular and len(titular.split()) < 2:
+        titular, titular_line = None, None
+    if titular is None and (holder := _unlabeled_holder(page)) is not None:
+        titular, titular_line = _clean_name(fold(holder.text)), holder
+    track.use("titular", titular_line)
+
+    cuenta = None
+    for pattern in (r"(?:NUMERO|NUM\.?|NO\.?) DE CUENTA|CUENTA NO\.?", r"\bCUENTA\b(?! CLABE| INTERBANCARIA)"):
+        raw, line = _label_value(page, pattern, r"[0-9OIL][0-9OIL \-]{6,20}", exclude=_BANK_LABELS)
+        digits = _digits_only(raw)
+        if digits and len(digits) >= 7 and digits != clabe:
+            cuenta = digits
+            track.use("numero_cuenta", line)
+            break
+
+    fecha = None
+    for pattern in (r"FECHA DE (?:CORTE|EMISION|EXPEDICION|CONSULTA)", r"PERIODO", r"\bFECHA\b"):
+        raw, line = _label_value(page, pattern, r".+", exclude=r"CLABE|CUENTA|R\.?\s?F\.?\s?C|TITULAR|SALDO")
+        dates = [parse_date(m) for m in re.findall(r"\d{1,2}\s*[/.\- ]\s*(?:\d{2}|[A-Z]{3,10})\s*[/.\- ]\s*\d{4}", raw or "")]
+        dates = [d for d in dates if d]
+        if dates:
+            fecha = dates[-1]  # en un periodo "del … al …", la fecha de corte es la última
+            track.use("fecha_documento", line)
+            break
+
+    credit = any(k in text for k in _CREDIT_KEYS)
+    debit = any(k in text for k in _DEBIT_KEYS)
+    tipo = "credito" if credit and not debit else "debito" if debit and not credit else None
+
+    data = BankStatementData(
+        illegible_fields=illegible,
+        banco=banco,
+        titular=titular,
+        rfc=rfc,
+        clabe=clabe,
+        numero_cuenta=cuenta,
+        tipo_cuenta=tipo,  # type: ignore[arg-type]
+        fecha_documento=fecha,
+    )
+    return data, track.low
+
+
 # --------------------------------------------------------------------------- licencia para conducir
 
 _LICENSE_LABELS = (r"LICENCIA|CONDUCIR|CIUDAD DE MEXICO|CDMX|CAPITAL|TRANSFORMACION|GOBIERNO|SECRETARIA|MOVILIDAD|"
@@ -832,6 +980,8 @@ def parse_page(page: OcrPage, min_confidence: float = 0.8, image: "np.ndarray | 
         data, low = parse_birth_certificate(page, min_confidence)
     elif classification.document_type == DocumentType.ACTA_DEFUNCION:
         data, low = parse_death_certificate(page, min_confidence)
+    elif classification.document_type == DocumentType.CARATULA_BANCARIA:
+        data, low = parse_bank_statement(page, min_confidence)
     else:
         return ParsedDocument(classification, None)
     return ParsedDocument(classification, data, low)

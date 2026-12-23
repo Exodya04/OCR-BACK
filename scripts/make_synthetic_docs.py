@@ -1,4 +1,5 @@
-"""Genera un acta de nacimiento (PNG y PDF), un acta de defunción (PNG y PDF) y un pasaporte ficticios para probar el flujo OCR.
+"""Genera un acta de nacimiento (PNG y PDF), un acta de defunción (PNG y PDF), una carátula bancaria
+y un pasaporte ficticios para probar el flujo OCR.
 
 Todos los datos son inventados. Uso:
     python scripts/make_synthetic_docs.py samples
@@ -14,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from validators import curp_check_digit, mrz_check_digit  # noqa: E402
+from validators import clabe_check_digit, curp_check_digit, mrz_check_digit, rfc_check_digit  # noqa: E402
 
 FONT = cv2.FONT_HERSHEY_DUPLEX
 
@@ -105,6 +106,34 @@ def make_death_certificate(out_dir: Path) -> None:
     Image.fromarray(cv2.cvtColor(page, cv2.COLOR_BGR2RGB)).save(out_dir / "acta_defuncion_sintetica.pdf", resolution=200)
 
 
+def make_bank_statement(out_dir: Path) -> None:
+    """Carátula de un banco inventado ("BANCO DEMO"); la CLABE usa el código 012 para que cuadre."""
+    clabe17, rfc12 = "01218000123456789", "PELJ900517AB"
+    clabe = clabe17 + str(clabe_check_digit(clabe17))
+    page = np.full((2200, 1700, 3), 255, np.uint8)
+    rows = [
+        (90, [("BANCO DEMO", 80, 1.3), ("ESTADO DE CUENTA", 1100, 0.9)]),
+        (140, [("BANCO DEMO, S.A., INSTITUCION DE BANCA MULTIPLE  R.F.C. BDE830831AB" + rfc_check_digit("BDE830831AB"), 80, 0.6)]),
+        (260, [("JUAN PEREZ LOPEZ", 80, 0.9), ("Periodo", 1000, 0.7)]),
+        (300, [("CALLE FICTICIA 123, COL. CENTRO", 80, 0.8), ("DEL 01/11/2024 AL 30/11/2024", 1000, 0.8)]),
+        (340, [("CUAUHTEMOC, CDMX, C.P. 06000", 80, 0.8)]),
+        (420, [("No. de Cuenta", 1000, 0.7)]),
+        (460, [("0123456789", 1000, 0.9)]),
+        (540, [("Cuenta CLABE", 1000, 0.7)]),
+        (580, [(clabe, 1000, 0.9)]),
+        (660, [("R.F.C.", 1000, 0.7)]),
+        (700, [(rfc12 + rfc_check_digit(rfc12), 1000, 0.9)]),
+        (820, [("CUENTA DE DEBITO", 80, 0.9)]),
+        (900, [("Saldo anterior", 80, 0.7), ("Depositos", 620, 0.7), ("Retiros", 1160, 0.7)]),
+        (945, [("$1,000.00", 80, 0.8), ("$500.00", 620, 0.8), ("$200.00", 1160, 0.8)]),
+    ]
+    for y, items in rows:
+        for text, x, scale in items:
+            _put(page, text, x, y, scale, 2 if scale >= 0.8 else 1)
+    cv2.imwrite(str(out_dir / "caratula_sintetica.png"), page)
+    Image.fromarray(cv2.cvtColor(page, cv2.COLOR_BGR2RGB)).save(out_dir / "caratula_sintetica.pdf", resolution=200)
+
+
 def make_passport(out_dir: Path) -> None:
     curp = _curp("PELJ900517HDFRPN0")
     number, birth, expiry, personal = "G12345678", "900517", "300101", curp[:14]
@@ -141,5 +170,6 @@ if __name__ == "__main__":
     out.mkdir(parents=True, exist_ok=True)
     make_acta(out)
     make_death_certificate(out)
+    make_bank_statement(out)
     make_passport(out)
-    print(f"Escritos acta_sintetica.png/.pdf, acta_defuncion_sintetica.png/.pdf y pasaporte_sintetico.jpg en {out}")
+    print(f"Escritos acta_sintetica, acta_defuncion_sintetica y caratula_sintetica (.png/.pdf) y pasaporte_sintetico.jpg en {out}")

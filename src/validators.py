@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Literal
 
-from schemas import BirthCertificateData, DeathCertificateData, DriverLicenseData, INEData, PassportData
+from schemas import BankStatementData, BirthCertificateData, DeathCertificateData, DriverLicenseData, INEData, PassportData
 from schemas.driver_license import CDMX
 
 Severity = Literal["error", "warning"]
@@ -459,6 +459,134 @@ def validate_death_certificate(data: DeathCertificateData, today: date | None = 
                 issues.append(ValidationIssue(
                     "edad", "edad_incoherente",
                     f"La edad ({data.edad}) no corresponde a las fechas ({_years_between(birth, died)} años).", "warning"))
+    return issues
+
+
+# --------------------------------------------------------------------------- carátula bancaria
+
+# Código de banco (3 primeros dígitos de la CLABE) → nombre corto y formas en que se imprime.
+# TODO: verificar tipo — catálogo parcial de los bancos más comunes; confirmar contra el de Banxico/SPEI.
+BANK_CODES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "002": ("BANAMEX", ("BANAMEX", "CITIBANAMEX", "BANCO NACIONAL DE MEXICO")),
+    "012": ("BBVA", ("BBVA", "BANCOMER")),
+    "014": ("SANTANDER", ("SANTANDER",)),
+    "019": ("BANJERCITO", ("BANJERCITO",)),
+    "021": ("HSBC", ("HSBC",)),
+    "030": ("BAJIO", ("BAJIO",)),
+    "036": ("INBURSA", ("INBURSA",)),
+    "042": ("MIFEL", ("MIFEL",)),
+    "044": ("SCOTIABANK", ("SCOTIABANK", "SCOTIA")),
+    "058": ("BANREGIO", ("BANREGIO", "HEY BANCO")),
+    "059": ("INVEX", ("INVEX",)),
+    "062": ("AFIRME", ("AFIRME",)),
+    "072": ("BANORTE", ("BANORTE",)),
+    "112": ("MONEX", ("MONEX",)),
+    "113": ("VE POR MAS", ("VE POR MAS", "BX+")),
+    "127": ("AZTECA", ("AZTECA",)),
+    "128": ("AUTOFIN", ("AUTOFIN",)),
+    "130": ("COMPARTAMOS", ("COMPARTAMOS",)),
+    "132": ("MULTIVA", ("MULTIVA",)),
+    "133": ("ACTINVER", ("ACTINVER",)),
+    "136": ("INTERCAM", ("INTERCAM",)),
+    "137": ("BANCOPPEL", ("BANCOPPEL", "COPPEL")),
+    "140": ("CONSUBANCO", ("CONSUBANCO",)),
+    "143": ("CIBANCO", ("CIBANCO",)),
+    "152": ("BANCREA", ("BANCREA",)),
+    "156": ("SABADELL", ("SABADELL",)),
+    "166": ("BANCO DEL BIENESTAR", ("BIENESTAR", "BANSEFI")),
+    "638": ("NU", ("NU MEXICO", "NUBANK")),
+    "646": ("STP", ("STP", "SISTEMA DE TRANSFERENCIAS Y PAGOS")),
+    "722": ("MERCADO PAGO", ("MERCADO PAGO",)),
+}
+
+CLABE_RE = re.compile(r"^\d{18}$")
+RFC_RE = re.compile(r"^[A-ZÑ&]{3,4}\d{6}[A-Z\d]{3}$")
+_RFC_GENERIC = {"XAXX010101000", "XEXX010101000"}
+_RFC_VALUES = {**{str(i): i for i in range(10)}, **{c: 10 + i for i, c in enumerate("ABCDEFGHIJKLMN")}, "&": 24,
+               **{c: 25 + i for i, c in enumerate("OPQRSTUVWXYZ")}, " ": 37, "Ñ": 38}
+
+
+def clabe_check_digit(clabe17: str) -> int:
+    """Dígito de control de la CLABE: pesos 3, 7, 1 sobre los 17 primeros dígitos, módulo 10."""
+    total = sum((int(d) * w) % 10 for d, w in zip(clabe17, (3, 7, 1) * 6))
+    return (10 - total % 10) % 10
+
+
+def rfc_check_digit(rfc12: str) -> str:
+    """Dígito verificador del RFC (algoritmo del SAT); las personas morales se rellenan con un espacio."""
+    base = rfc12.rjust(12)
+    total = sum(_RFC_VALUES.get(c, 0) * (13 - i) for i, c in enumerate(base))
+    digit = 11 - total % 11
+    return "0" if digit == 11 else "A" if digit == 10 else str(digit)
+
+
+def bank_from_clabe(clabe: str | None) -> str | None:
+    return BANK_CODES[clabe[:3]][0] if clabe and clabe[:3] in BANK_CODES else None
+
+
+def _fold(text: str) -> str:
+    plain = unicodedata.normalize("NFKD", text.upper())
+    return "".join(c for c in plain if not unicodedata.combining(c))
+
+
+def _rfc_matches_name(rfc: str, titular: str) -> bool:
+    """Las 4 letras del RFC contra el nombre, en orden "nombre apellidos" o "apellidos nombre"."""
+    words = _curp_words(titular)
+    if len(words) < 2:
+        return True
+    orders = [(words[-2], words[-1], " ".join(words[:-2])), (words[0], words[1], " ".join(words[2:]))]
+    if len(words) == 2:
+        orders = [(words[1], None, words[0]), (words[0], None, words[1])]
+    for paterno, materno, nombres in orders:
+        expected = curp_name_letters(paterno, materno, nombres or None)
+        if expected and (rfc[:4] == expected or (rfc[1] == "X" and rfc[0] + rfc[2:4] == expected[0] + expected[2:])):
+            return True
+    return False
+
+
+def validate_bank_statement(data: BankStatementData, today: date | None = None) -> list[ValidationIssue]:
+    today = today or date.today()
+    issues: list[ValidationIssue] = []
+
+    if data.clabe is None:
+        issues.append(ValidationIssue("clabe", "clabe_no_visible", "No se encontró la CLABE interbancaria."))
+    elif not CLABE_RE.match(data.clabe):
+        issues.append(ValidationIssue("clabe", "clabe_formato", "La CLABE debe tener 18 dígitos."))
+    elif clabe_check_digit(data.clabe[:17]) != int(data.clabe[17]):
+        issues.append(ValidationIssue("clabe", "clabe_digito_control", "El dígito de control de la CLABE no cuadra: revisar la lectura."))
+    else:
+        code_bank = bank_from_clabe(data.clabe)
+        if code_bank is None:
+            issues.append(ValidationIssue("clabe", "banco_desconocido", f"El código de banco {data.clabe[:3]} no está en el catálogo.", "warning"))
+        elif data.banco and not any(alias in _fold(data.banco) for alias in BANK_CODES[data.clabe[:3]][1]):
+            issues.append(ValidationIssue("banco", "banco_vs_clabe", f"La CLABE es de {code_bank} y el banco impreso es otro.", "warning"))
+        account = (data.numero_cuenta or "").lstrip("0")
+        if account and account not in data.clabe[6:17]:
+            issues.append(ValidationIssue("numero_cuenta", "cuenta_vs_clabe", "El número de cuenta no aparece dentro de la CLABE.", "warning"))
+
+    if data.rfc is None:
+        issues.append(ValidationIssue("rfc", "rfc_no_visible", "No se encontró el RFC del titular."))
+    elif not RFC_RE.match(data.rfc) or parse_iso_date(f"20{data.rfc[-9:-7]}-{data.rfc[-7:-5]}-{data.rfc[-5:-3]}") is None:
+        issues.append(ValidationIssue("rfc", "rfc_formato", f"'{data.rfc}' no tiene el formato de un RFC."))
+    elif data.rfc in _RFC_GENERIC:
+        issues.append(ValidationIssue("rfc", "rfc_generico", "Es el RFC genérico de público en general, no el del titular.", "warning"))
+    else:
+        if rfc_check_digit(data.rfc[:-1]) != data.rfc[-1]:
+            issues.append(ValidationIssue("rfc", "rfc_digito_verificador", "El dígito verificador del RFC no cuadra: revisar la lectura.", "warning"))
+        if len(data.rfc) == 12:
+            issues.append(ValidationIssue("rfc", "rfc_persona_moral", "El RFC es de una persona moral (empresa), no de una persona.", "warning"))
+        elif data.titular and not _rfc_matches_name(data.rfc, data.titular):
+            issues.append(ValidationIssue("rfc", "rfc_vs_titular", "Las iniciales del RFC no corresponden al nombre del titular.", "warning"))
+
+    if data.tipo_cuenta == "credito":
+        issues.append(ValidationIssue("tipo_cuenta", "cuenta_no_debito", "Es una tarjeta de crédito; se pide una cuenta de débito."))
+    elif data.tipo_cuenta is None:
+        issues.append(ValidationIssue("tipo_cuenta", "tipo_cuenta_no_identificado", "No se distingue si la cuenta es de débito.", "warning"))
+
+    issues += _check_iso_date("fecha_documento", data.fecha_documento)
+    issued = parse_iso_date(data.fecha_documento)
+    if issued and issued > today:
+        issues.append(ValidationIssue("fecha_documento", "fecha_futura", "La fecha del documento está en el futuro."))
     return issues
 
 

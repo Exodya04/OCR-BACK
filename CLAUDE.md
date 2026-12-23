@@ -1,7 +1,7 @@
 # CLAUDE.md — doc-extractor
 
 Servicio que recibe la foto (o el PDF) de un documento de identidad (INE, pasaporte, actas de
-nacimiento y de defunción mexicanas, licencia para conducir de la CDMX), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
+nacimiento y de defunción mexicanas, licencia para conducir de la CDMX, carátula bancaria), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
 datos a JSON y los valida con reglas deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
 
 Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACTOR_BACKEND`:
@@ -57,6 +57,12 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
    de un acta de nacimiento no la cambia de tipo). `parse_death_certificate` lee por secciones: la persona
    fallecida hasta el siguiente encabezado (`_DEATH_SECTIONS`), luego cónyuge y declarante con su parentesco.
    La causa de muerte no se extrae a propósito (dato de salud sensible, el trámite no la necesita).
+   La carátula bancaria (`parse_bank_statement`) se clasifica con `_BANK_KEYS`, el nombre del banco y, sobre todo,
+   una CLABE cuyo dígito de control cuadra (`find_clabe`, que corrige O/0, I/1… solo en tramos con ≥ 14 dígitos).
+   Cada banco acomoda distinto, así que no hay posiciones: el RFC del titular es el que está junto a "R.F.C." y
+   lejos de la razón social del banco (`_BANK_OWN`, el banco imprime su propio RFC); el titular sale de una
+   etiqueta o, sin ella, del renglón de nombre arriba del domicilio (`_unlabeled_holder`). El número de tarjeta,
+   saldos y movimientos no se extraen.
    La licencia (`parse_driver_license`) se clasifica solo si trae el título "LICENCIA PARA CONDUCIR" y se lee por
    anclas: folio arriba a la derecha, nombre en los renglones justo arriba de la CURP, "PERMANENTE", "TIPO" con su
    letra, etiquetas de expedición y antigüedad. QR (`detect_qr`, solo lo localiza, no lo decodifica) y firma
@@ -77,6 +83,11 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
 - Acta de defunción: defunción y registro no futuros, registro después de la defunción, defunción después del
   nacimiento; CURP contra sexo, iniciales y fecha (si el acta la trae); edad impresa contra la de las fechas
   (nacimiento o, si no viene, la de la CURP), ±1 año, como aviso.
+- Carátula bancaria: CLABE y RFC visibles (error si faltan); CLABE de 18 dígitos con su dígito de control (pesos
+  3-7-1); banco del código CLABE (`validators.BANK_CODES`, catálogo parcial) contra el impreso y número de cuenta
+  dentro de la CLABE (avisos); RFC con formato y fecha válidos, dígito verificador del SAT, genérico, de persona
+  moral o con iniciales que no corresponden al titular (avisos; el titular se prueba en orden "nombre apellidos" y
+  "apellidos nombre"); tarjeta de crédito = error `cuenta_no_debito`, tipo no identificado = aviso.
 - Licencia: CURP, expedición (no futura ni antes del nacimiento de la CURP), folio y tipo (avisos), vigencia
   "PERMANENTE" o fecha no vencida; avisos si no es de la CDMX o si no se encontró el QR. La firma no da aviso:
   el frente real del diseño 2026 no la trae (lleva el escudo); `tiene_firma` queda solo como dato.
@@ -93,7 +104,7 @@ de `registry.DOCUMENT_SPECS` → validadores.
 | `python scripts/run_local.py <imagen>` | Procesa una imagen e imprime el JSON, sin levantar la API. |
 | `python scripts/bench_ocr.py <imagen>` | Tiempo por imagen en modo OCR con los modelos ya cargados. |
 | `python scripts/make_synthetic_ine.py samples/ine_sintetica.jpg` | Genera una INE ficticia para pruebas. |
-| `python scripts/make_synthetic_docs.py samples` | Genera un acta de nacimiento y una de defunción (PNG y PDF) y un pasaporte mexicano ficticios. |
+| `python scripts/make_synthetic_docs.py samples` | Genera actas de nacimiento y de defunción y una carátula bancaria (PNG y PDF) y un pasaporte mexicano ficticios. |
 
 ## PWA (`web/`)
 
@@ -152,7 +163,7 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 - Imágenes reales solo en `samples/` (ignorado por git): son datos personales. Para pruebas compartidas, usar sintéticas.
 - Pendiente de verificar con credenciales reales: si la MRZ del reverso de la INE usa H/M o el M/F de ICAO
   (`TODO` en `ocr_parsers.parse_ine`), y los diseños de INE modelo C/D (las reglas se probaron con el acomodo E/F/G/H).
-- Las actas (nacimiento y defunción) solo se han probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
+- Las actas (nacimiento y defunción) y la carátula bancaria solo se han probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
   etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente). El pasaporte ya se
   probó con 9 fotos reales (`samples/pasaportes/`, ignorado): el sexo impreso es M/F (masculino/femenino) como en la MRZ.
 - Licencia de la CDMX (diseño 2026) probada con 1 licencia real en 4 fotos (vertical, horizontal en los dos
