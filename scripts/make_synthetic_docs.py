@@ -1,4 +1,4 @@
-"""Genera un acta de nacimiento (PNG y PDF) y un pasaporte ficticios para probar el flujo OCR.
+"""Genera un acta de nacimiento (PNG y PDF), un acta de defunción (PNG y PDF) y un pasaporte ficticios para probar el flujo OCR.
 
 Todos los datos son inventados. Uso:
     python scripts/make_synthetic_docs.py samples
@@ -65,6 +65,46 @@ def make_acta(out_dir: Path) -> None:
     Image.fromarray(cv2.cvtColor(page, cv2.COLOR_BGR2RGB)).save(out_dir / "acta_sintetica.pdf", resolution=200)
 
 
+def make_death_certificate(out_dir: Path) -> None:
+    page = np.full((2200, 1700, 3), 255, np.uint8)
+    rows = [
+        (90, [("ESTADOS UNIDOS MEXICANOS", 80, 1.0), ("IDENTIFICADOR ELECTRONICO", 1150, 0.7)]),
+        (130, [("09002001202400456", 1150, 0.8)]),
+        (200, [("ACTA DE DEFUNCION", 580, 1.4)]),
+        (300, [("Entidad de Registro", 80, 0.7), ("Municipio de Registro", 520, 0.7), ("Oficialia", 960, 0.7),
+               ("Fecha de Registro", 1260, 0.7)]),
+        (345, [("CIUDAD DE MEXICO", 80, 0.8), ("CUAUHTEMOC", 520, 0.8), ("0003", 960, 0.8), ("12/03/2024", 1260, 0.8)]),
+        (430, [("Libro", 80, 0.7), ("Numero de Acta", 520, 0.7)]),
+        (475, [("0002", 80, 0.8), ("00789", 520, 0.8)]),
+        (580, [("DATOS DE LA PERSONA FALLECIDA", 80, 0.9)]),
+        (660, [("Nombre(s):", 80, 0.7), ("Primer Apellido:", 620, 0.7), ("Segundo Apellido:", 1160, 0.7)]),
+        (705, [("JUAN", 80, 0.9), ("PEREZ", 620, 0.9), ("LOPEZ", 1160, 0.9)]),
+        (800, [("Sexo:", 80, 0.7), ("Edad:", 620, 0.7), ("Estado Civil:", 1160, 0.7)]),
+        (845, [("HOMBRE", 80, 0.9), ("73 ANOS", 620, 0.9), ("CASADO", 1160, 0.9)]),
+        (940, [("Nacionalidad:", 80, 0.7), ("Clave Unica de Registro de Poblacion", 620, 0.7)]),
+        (985, [("MEXICANA", 80, 0.9), (_curp("PELJ500517HDFRPN0"), 620, 0.9)]),
+        (1100, [("DATOS DE LA DEFUNCION", 80, 0.9)]),
+        (1180, [("Fecha de Defuncion:", 80, 0.7), ("Lugar de Defuncion:", 620, 0.7)]),
+        (1225, [("10/03/2024", 80, 0.9), ("CUAUHTEMOC, CDMX", 620, 0.9)]),
+        (1310, [("Folio del Certificado de Defuncion:", 80, 0.7)]),
+        (1355, [("240123456", 80, 0.9)]),
+        (1460, [("DATOS DEL CONYUGE", 80, 0.9)]),
+        (1530, [("Nombre(s):", 80, 0.7), ("Primer Apellido:", 620, 0.7), ("Segundo Apellido:", 1160, 0.7)]),
+        (1575, [("ANA", 80, 0.9), ("GOMEZ", 620, 0.9), ("MARTINEZ", 1160, 0.9)]),
+        (1680, [("DATOS DEL DECLARANTE", 80, 0.9)]),
+        (1750, [("Nombre(s):", 80, 0.7), ("Primer Apellido:", 620, 0.7), ("Segundo Apellido:", 1160, 0.7)]),
+        (1795, [("LUIS", 80, 0.9), ("PEREZ", 620, 0.9), ("GOMEZ", 1160, 0.9)]),
+        (1880, [("Parentesco:", 80, 0.7)]),
+        (1925, [("HIJO", 80, 0.9)]),
+        (2050, [("ANOTACIONES MARGINALES", 80, 0.8)]),
+    ]
+    for y, items in rows:
+        for text, x, scale in items:
+            _put(page, text, x, y, scale, 2 if scale >= 0.8 else 1)
+    cv2.imwrite(str(out_dir / "acta_defuncion_sintetica.png"), page)
+    Image.fromarray(cv2.cvtColor(page, cv2.COLOR_BGR2RGB)).save(out_dir / "acta_defuncion_sintetica.pdf", resolution=200)
+
+
 def make_passport(out_dir: Path) -> None:
     curp = _curp("PELJ900517HDFRPN0")
     number, birth, expiry, personal = "G12345678", "900517", "300101", curp[:14]
@@ -100,5 +140,6 @@ if __name__ == "__main__":
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "samples")
     out.mkdir(parents=True, exist_ok=True)
     make_acta(out)
+    make_death_certificate(out)
     make_passport(out)
-    print(f"Escritos acta_sintetica.png, acta_sintetica.pdf y pasaporte_sintetico.jpg en {out}")
+    print(f"Escritos acta_sintetica.png/.pdf, acta_defuncion_sintetica.png/.pdf y pasaporte_sintetico.jpg en {out}")

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Literal
 
-from schemas import BirthCertificateData, DriverLicenseData, INEData, PassportData
+from schemas import BirthCertificateData, DeathCertificateData, DriverLicenseData, INEData, PassportData
 from schemas.driver_license import CDMX
 
 Severity = Literal["error", "warning"]
@@ -414,6 +414,51 @@ def validate_birth_certificate(data: BirthCertificateData, today: date | None = 
         issues += validate_curp(getattr(data, field), field)
     if data.curp and data.curp in (data.progenitor_1_curp, data.progenitor_2_curp):
         issues.append(ValidationIssue("curp", "curp_repetida", "La CURP de la persona registrada es igual a la de un progenitor."))
+    return issues
+
+
+# --------------------------------------------------------------------------- acta de defunción
+
+def _years_between(start: date, end: date) -> int:
+    return end.year - start.year - ((end.month, end.day) < (start.month, start.day))
+
+
+def validate_death_certificate(data: DeathCertificateData, today: date | None = None) -> list[ValidationIssue]:
+    today = today or date.today()
+    issues: list[ValidationIssue] = []
+    for field in ("fecha_nacimiento", "fecha_defuncion", "fecha_registro"):
+        issues += _check_iso_date(field, getattr(data, field))
+
+    born = parse_iso_date(data.fecha_nacimiento)
+    died = parse_iso_date(data.fecha_defuncion)
+    registered = parse_iso_date(data.fecha_registro)
+    for field, value in (("fecha_defuncion", died), ("fecha_registro", registered)):
+        if value and value > today:
+            issues.append(ValidationIssue(field, "fecha_futura", f"La {field.replace('_', ' ')} está en el futuro."))
+    if died and registered and registered < died:
+        issues.append(ValidationIssue("fecha_registro", "fechas_incoherentes", "El registro es anterior a la defunción."))
+    if born and died and died < born:
+        issues.append(ValidationIssue("fecha_defuncion", "fechas_incoherentes", "La defunción es anterior al nacimiento."))
+
+    if data.identificador_electronico is not None and not data.identificador_electronico.isdigit():
+        issues.append(ValidationIssue("identificador_electronico", "identificador_formato", "El identificador electrónico debe tener solo dígitos.", "warning"))
+
+    issues += validate_curp(data.curp)
+    issues += check_curp_vs_person(
+        data.curp, fecha_nacimiento=data.fecha_nacimiento, sexo_hm=data.sexo,
+        primer_apellido=data.primer_apellido, segundo_apellido=data.segundo_apellido, nombres=data.nombres,
+    )
+
+    # La edad impresa contra la que dan las fechas (la de nacimiento o, si no viene, la de la CURP).
+    if data.edad is not None:
+        if not data.edad.isdigit() or int(data.edad) > 130:
+            issues.append(ValidationIssue("edad", "edad_formato", f"'{data.edad}' no parece una edad en años.", "warning"))
+        elif died:
+            birth = born or (parse_iso_date(_curp_birth_iso(data.curp)) if data.curp and CURP_RE.match(data.curp) else None)
+            if birth and birth <= died and abs(_years_between(birth, died) - int(data.edad)) > 1:
+                issues.append(ValidationIssue(
+                    "edad", "edad_incoherente",
+                    f"La edad ({data.edad}) no corresponde a las fechas ({_years_between(birth, died)} años).", "warning"))
     return issues
 
 

@@ -16,6 +16,7 @@ from mrz import MRZResult, find_mrz
 from ocr_layout import OcrLine, OcrPage, find_label, fold, lines_between, text_after_label, value_near
 from schemas import (
     BirthCertificateData,
+    DeathCertificateData,
     DocumentClassification,
     DocumentType,
     DriverLicenseData,
@@ -56,6 +57,9 @@ _INE_KEYS = ("INSTITUTO NACIONAL ELECTORAL", "CREDENCIAL PARA VOTAR", "CLAVE DE 
 _PASSPORT_KEYS = ("PASAPORTE", "PASSPORT")
 _ACTA_KEYS = ("ACTA DE NACIMIENTO", "REGISTRO CIVIL", "IDENTIFICADOR ELECTRONICO", "DATOS DE FILIACION",
               "PERSONA REGISTRADA")
+# Las dos actas comparten el encabezado del Registro Civil; estas solo salen en la de defunción.
+_DEATH_KEYS = ("ACTA DE DEFUNCION", "FALLECID", "FINADO", "DATOS DE LA DEFUNCION", "FECHA DE DEFUNCION", "CADAVER")
+_BIRTH_ONLY_KEYS = ("ACTA DE NACIMIENTO", "DATOS DE FILIACION", "PERSONA REGISTRADA")
 
 
 _LICENSE_TITLE = r"LICENCIA\s*(?:PARA|DE)?\s*CONDUCIR"
@@ -66,7 +70,7 @@ def classify(page: OcrPage, mrz: MRZResult | None) -> DocumentClassification:
     text = fold(page.full_text())
     ine_score = sum(key in text for key in _INE_KEYS) +(2 if mrz and mrz.format == "TD1" and mrz.issuing_state == "MEX" else 0)
     passport_score = sum(key in text for key in _PASSPORT_KEYS) + (2 if mrz and mrz.format == "TD3" else 0)
-    acta_score = sum(key in text for key in _ACTA_KEYS)
+    acta_score = sum(key in text for key in _ACTA_KEYS + _DEATH_KEYS)
     # El título es obligatorio: "CIUDAD DE MEXICO" o "PERMANENTE" solos también salen en un domicilio o un acta.
     license_title = bool(re.search(_LICENSE_TITLE, text))
     license_score = (2 + sum(key in text for key in _LICENSE_KEYS) + bool(re.search(r"\bTIPO\s*[A-E]\b", text))
@@ -81,6 +85,15 @@ def classify(page: OcrPage, mrz: MRZResult | None) -> DocumentClassification:
         return DocumentClassification(document_type=DocumentType.LICENCIA_CONDUCIR, side="anverso", is_legible=legible,
                                       reason=f"Textos de licencia para conducir (puntaje {license_score}).")
     if acta_score > max(ine_score, passport_score):
+        # El título decide; sin título (no se leyó), los textos propios de cada acta. Un acta de
+        # nacimiento puede traer "defunción" en sus anotaciones, por eso no basta con esa palabra.
+        death = sum(key in text for key in _DEATH_KEYS)
+        birth = sum(key in text for key in _BIRTH_ONLY_KEYS)
+        is_death = ("ACTA DE DEFUNCION" in text) if ("ACTA DE DEFUNCION" in text) != ("ACTA DE NACIMIENTO" in text) \
+            else death > birth
+        if is_death:
+            return DocumentClassification(document_type=DocumentType.ACTA_DEFUNCION, side="no_aplica",
+                                          is_legible=legible, reason=f"Textos de acta de defunción (puntaje {acta_score}).")
         return DocumentClassification(document_type=DocumentType.ACTA_NACIMIENTO, side="no_aplica", is_legible=legible,
                                       reason=f"Textos de acta de nacimiento (puntaje {acta_score}).")
     if ine_score >= passport_score:
@@ -355,7 +368,8 @@ def parse_passport(page: OcrPage, mrz: MRZResult | None, min_confidence: float) 
 
 _ACTA_LABELS = (r"NOMBRE|APELLIDO|SEXO|FECHA DE|LUGAR DE|ENTIDAD|MUNICIPIO|OFICIALIA|LIBRO|NUMERO DE ACTA|"
                 r"NACIONALIDAD|CURP|CLAVE UNICA|IDENTIFICADOR|DATOS DE|PADRE|MADRE|PROGENITOR|ACTA DE NACIMIENTO|"
-                r"REGISTRO CIVIL|ANOTACIONES|CERTIFICA|\bEDAD\b")
+                r"REGISTRO CIVIL|ANOTACIONES|CERTIFICA|\bEDAD\b|DEFUNCION|FALLECI|FINADO|PARENTESCO|ESTADO CIVIL|"
+                r"DECLARANTE|INFORMANTE|CONYUGE|FOLIO|CAUSA|DESTINO|\bHORA\b|TESTIGO")
 _PARENT_HEADER = r"^(PADRE|MADRE|PROGENITORA?\s*[12]?|DATOS DEL (PADRE|PROGENITOR)|DATOS DE LA (MADRE|PROGENITORA))\b"
 
 
@@ -501,6 +515,123 @@ def parse_birth_certificate(page: OcrPage, min_confidence: float) -> tuple[Birth
         progenitor_2_nombre=parents[1]["nombre"],
         progenitor_2_curp=parents[1]["curp"],
         progenitor_2_nacionalidad=parents[1]["nacionalidad"],
+    )
+    return data, track.low
+
+
+# --------------------------------------------------------------------------- acta de defunción
+
+_DECEASED_HEADER = r"PERSONA FALLECIDA|DEL FALLECIDO|DE LA FALLECIDA|DEL FINADO|DEL DIFUNTO"
+# Encabezados de las secciones que siguen a la de la persona fallecida (cada una cierra la anterior).
+_DEATH_SECTIONS = (r"DATOS DE LA DEFUNCION|DECLARANTE|INFORMANTE|DATOS DE (LOS )?PADRES|FILIACION|^PADRE\b|^MADRE\b|"
+                   r"CONYUGE|TESTIGO|ANOTACIONES|\bCERTIFICA\b")
+
+
+def _section(page: OcrPage, start: str | None, after: float = float("-inf")) -> _Region | None:
+    """Región desde el encabezado `start` (o desde arriba) hasta el siguiente encabezado de sección."""
+    lines = page.sorted_lines()
+    if start is not None:
+        regex = re.compile(start)
+        head = next((l for l in lines if l.cy > after and regex.search(fold(l.text))), None)
+        if head is None:
+            return None
+        top, first = head.y0, head
+    else:
+        top, first = float("-inf"), None
+    boundary = re.compile(_DEATH_SECTIONS)
+    nxt = next((l for l in lines if l is not first and l.y0 > top + 1 and boundary.search(fold(l.text).strip())
+                and not (start and re.search(start, fold(l.text)))), None)
+    return _Region(y0=top, y1=nxt.y0 if nxt is not None else float("inf"))
+
+
+def _full_name(page: OcrPage, region: _Region, header: str, track: _Tracker, field: str) -> str | None:
+    """Nombre completo de un tercero (cónyuge, declarante): por etiquetas o junto al encabezado."""
+    nombres, primero, segundo = _person_name(page, region, track, field)
+    if not any((nombres, primero, segundo)):
+        full, line = _value_in(page, region, rf"(?:{header})(?:\s*\(?A\)?)?|\bNOMBRE\b")
+        track.use(field, line)
+        nombres = _clean_name(full)
+    return " ".join(x for x in (nombres, primero, segundo) if x) or None
+
+
+def parse_death_certificate(page: OcrPage, min_confidence: float) -> tuple[DeathCertificateData, list[str]]:
+    track = _Tracker(min_confidence)
+    illegible: list[str] = []
+    everywhere = _Region()
+
+    head = find_label(page, _DECEASED_HEADER)
+    deceased = _section(page, _DECEASED_HEADER) or _section(page, None) or everywhere
+    # El encabezado del acta (entidad, municipio de registro…) va arriba de la persona fallecida.
+    header_zone = _Region(y1=head.y0) if head is not None else deceased
+
+    nombres, primero, segundo = _person_name(page, deceased, track, "nombres")
+    if nombres is None and primero is None:
+        illegible.append("nombres")
+    sexo_raw, sexo_line = _value_in(page, deceased, r"\bSEXO\b", r"HOMBRE|MUJER|MASCULINO|FEMENINO|\b[HMF]\b")
+    sexo = {"HOMBRE": "H", "H": "H", "MASCULINO": "H", "MUJER": "M", "M": "M", "F": "M", "FEMENINO": "M"}.get(
+        fold(sexo_raw or ""))
+    edad, edad_line = _value_in(page, deceased, r"\bEDAD\b", r"\d{1,3}")
+    estado_civil, civil_line = _value_in(page, deceased, r"ESTADO CIVIL")
+    nacionalidad, nac_line = _value_in(page, deceased, r"NACIONALIDAD")
+    nacimiento_raw, born_line = _value_in(page, deceased, r"FECHA DE NACIMIENTO")
+    curps = _find_curps(_in_region(page, deceased))
+    curp, curp_line = curps[0] if curps else (None, None)
+
+    defuncion_raw, died_line = _value_in(page, everywhere, r"FECHA DE (LA )?DEFUNCION|FECHA DEL? FALLECIMIENTO")
+    lugar, lugar_line = _value_in(page, everywhere, r"LUGAR DE (LA )?DEFUNCION|LUGAR DEL? FALLECIMIENTO")
+    folio, folio_line = _value_in(page, everywhere, r"(FOLIO|NUMERO) DEL? CERTIFICADO|CERTIFICADO DE DEFUNCION",
+                                  r"[0-9OIL]{6,12}")
+
+    entidad, entidad_line = _value_in(page, header_zone, r"ENTIDAD DE REGISTRO|ENTIDAD FEDERATIVA")
+    municipio, mun_line = _value_in(page, header_zone, r"MUNICIPIO DE REGISTRO|\bMUNICIPIO\b")
+    oficialia, ofi_line = _value_in(page, everywhere, r"OFICIALIA", r"[0-9OIL]{1,5}")
+    registro_raw, reg_line = _value_in(page, everywhere, r"FECHA DE REGISTRO")
+    libro, libro_line = _value_in(page, everywhere, r"\bLIBRO\b", r"[0-9OIL]{1,6}")
+    numero_acta, acta_line = _value_in(page, everywhere, r"(NUMERO DE ACTA|NO\.? DE ACTA|\bACTA\b(?! DE (NACIMIENTO|DEFUNCION)))",
+                                       r"[0-9OIL]{1,8}")
+    ident_raw, ident_line = _value_in(page, everywhere, r"IDENTIFICADOR ELECTRONICO", r"[0-9OIL ]{8,}")
+
+    for name, line in (("sexo", sexo_line), ("edad", edad_line), ("estado_civil", civil_line),
+                       ("nacionalidad", nac_line), ("fecha_nacimiento", born_line), ("curp", curp_line),
+                       ("fecha_defuncion", died_line), ("lugar_defuncion", lugar_line),
+                       ("folio_certificado_defuncion", folio_line), ("entidad_registro", entidad_line),
+                       ("municipio_registro", mun_line), ("oficialia", ofi_line), ("fecha_registro", reg_line),
+                       ("libro", libro_line), ("numero_acta", acta_line), ("identificador_electronico", ident_line)):
+        track.use(name, line)
+
+    conyuge_zone = _section(page, r"CONYUGE")
+    conyuge = _full_name(page, conyuge_zone, r"CONYUGE", track, "conyuge_nombre") if conyuge_zone else None
+    declarante_zone = _section(page, r"DECLARANTE|INFORMANTE")
+    declarante, parentesco = None, None
+    if declarante_zone is not None:
+        declarante = _full_name(page, declarante_zone, r"DECLARANTE|INFORMANTE", track, "declarante_nombre")
+        parentesco, par_line = _value_in(page, declarante_zone, r"PARENTESCO")
+        track.use("declarante_parentesco", par_line)
+
+    data = DeathCertificateData(
+        illegible_fields=illegible,
+        identificador_electronico=_digits_only(ident_raw),
+        curp=curp,
+        nombres=nombres,
+        primer_apellido=primero,
+        segundo_apellido=segundo,
+        sexo=sexo,  # type: ignore[arg-type]
+        edad=_digits_only(edad),
+        estado_civil=_clean_name(estado_civil),
+        nacionalidad=_clean_name(nacionalidad),
+        fecha_nacimiento=parse_date(nacimiento_raw) if nacimiento_raw else None,
+        fecha_defuncion=parse_date(defuncion_raw) if defuncion_raw else None,
+        lugar_defuncion=lugar,
+        folio_certificado_defuncion=_digits_only(folio),
+        entidad_registro=_clean_name(entidad),
+        municipio_registro=_clean_name(municipio),
+        oficialia=_digits_only(oficialia),
+        fecha_registro=parse_date(registro_raw) if registro_raw else None,
+        libro=_digits_only(libro),
+        numero_acta=_digits_only(numero_acta),
+        conyuge_nombre=conyuge,
+        declarante_nombre=declarante,
+        declarante_parentesco=_clean_name(parentesco),
     )
     return data, track.low
 
@@ -699,6 +830,8 @@ def parse_page(page: OcrPage, min_confidence: float = 0.8, image: "np.ndarray | 
         data, low = parse_passport(page, mrz, min_confidence)
     elif classification.document_type == DocumentType.ACTA_NACIMIENTO:
         data, low = parse_birth_certificate(page, min_confidence)
+    elif classification.document_type == DocumentType.ACTA_DEFUNCION:
+        data, low = parse_death_certificate(page, min_confidence)
     else:
         return ParsedDocument(classification, None)
     return ParsedDocument(classification, data, low)

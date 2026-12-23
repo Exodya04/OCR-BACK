@@ -78,10 +78,15 @@ class ProcessResult(BaseModel):
 
 ProcessResult.model_rebuild()
 
+# Documentos en papel: sin datos de control que verificar y con fondo blanco (el detector de
+# reflejos lo confunde con brillo).
+PAPER_TYPES = frozenset({DocumentType.ACTA_NACIMIENTO, DocumentType.ACTA_DEFUNCION})
+
 _DOCUMENT_NAMES = {
     DocumentType.INE: ("INE", "INE"),
     DocumentType.PASAPORTE: ("pasaporte", "pasaportes"),
     DocumentType.ACTA_NACIMIENTO: ("acta de nacimiento", "actas de nacimiento"),
+    DocumentType.ACTA_DEFUNCION: ("acta de defunción", "actas de defunción"),
     DocumentType.LICENCIA_CONDUCIR: ("licencia para conducir", "licencias para conducir"),
 }
 
@@ -230,7 +235,7 @@ class DocumentService:
         parsed = parse_page(page, min_confidence=self.settings.ocr_min_confidence, image=page.image, hint=hint)
         if parsed.classification.document_type == DocumentType.LICENCIA_CONDUCIR:
             parsed = self._read_license(parsed, page, document, blur)
-        elif large and max(document.shape[:2]) < 2400 and parsed.classification.document_type != DocumentType.ACTA_NACIMIENTO \
+        elif large and max(document.shape[:2]) < 2400 and parsed.classification.document_type not in PAPER_TYPES \
                 and not _control_verified(self._finish("ocr", blur, parsed.classification, parsed.data, [], None)):
             # Una imagen chica ampliada casi 3x a veces hace que el OCR voltee la MRZ; a otras sí
             # les sirve. Si la primera lectura no verificó sus datos de control, se lee a 1600 y
@@ -257,7 +262,7 @@ class DocumentService:
         # además, los datos de control no se pudieron verificar.
         tolerated = {**quality_info, "ok": True, "reasons": [], "glare_tolerated": True}
         result = self._finish("ocr", blur, parsed.classification, parsed.data, extra, tolerated)
-        if parsed.classification.document_type == DocumentType.ACTA_NACIMIENTO or _control_verified(result):
+        if parsed.classification.document_type in PAPER_TYPES or _control_verified(result):
             return result
         return ProcessResult(status="rechazado", backend="ocr", blur=blur, quality=quality_info,
                              classification=parsed.classification, message=" ".join(glare_reasons))

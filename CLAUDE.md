@@ -1,7 +1,7 @@
 # CLAUDE.md — doc-extractor
 
-Servicio que recibe la foto (o el PDF) de un documento de identidad (INE, pasaporte, acta de
-nacimiento mexicana, licencia para conducir de la CDMX), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
+Servicio que recibe la foto (o el PDF) de un documento de identidad (INE, pasaporte, actas de
+nacimiento y de defunción mexicanas, licencia para conducir de la CDMX), descarta fotos borrosas o con reflejos, clasifica el documento, extrae sus
 datos a JSON y los valida con reglas deterministas (CURP, MRZ ICAO 9303, fechas, vigencia).
 
 Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACTOR_BACKEND`:
@@ -52,6 +52,11 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
    + extracción por etiquetas y posición. Corrige confusiones O/0, I/1, S/5… por posición y con dígitos verificadores.
    El acta se lee por regiones: persona registrada arriba de "Datos de filiación" y un bloque por progenitor
    (apilados o en dos columnas), para no mezclar las CURP de los padres con la del registrado.
+   Las dos actas comparten el encabezado del Registro Civil: decide el título ("ACTA DE DEFUNCION") y, si no se
+   leyó, los textos propios de cada una (`_DEATH_KEYS` contra `_BIRTH_ONLY_KEYS`; "defunción" en las anotaciones
+   de un acta de nacimiento no la cambia de tipo). `parse_death_certificate` lee por secciones: la persona
+   fallecida hasta el siguiente encabezado (`_DEATH_SECTIONS`), luego cónyuge y declarante con su parentesco.
+   La causa de muerte no se extrae a propósito (dato de salud sensible, el trámite no la necesita).
    La licencia (`parse_driver_license`) se clasifica solo si trae el título "LICENCIA PARA CONDUCIR" y se lee por
    anclas: folio arriba a la derecha, nombre en los renglones justo arriba de la CURP, "PERMANENTE", "TIPO" con su
    letra, etiquetas de expedición y antigüedad. QR (`detect_qr`, solo lo localiza, no lo decodifica) y firma
@@ -69,6 +74,9 @@ Dos motores con la misma salida (`service.ProcessResult`), elegidos con `EXTRACT
   ilegible no es lo mismo que inconsistente, y no se compara nada contra una lectura dañada.
 - Acta: fechas (registro después del nacimiento, nada en el futuro), CURP del registrado contra fecha, sexo e
   iniciales del nombre (reglas RENAPO en `validators.curp_name_letters`), CURP de los progenitores.
+- Acta de defunción: defunción y registro no futuros, registro después de la defunción, defunción después del
+  nacimiento; CURP contra sexo, iniciales y fecha (si el acta la trae); edad impresa contra la de las fechas
+  (nacimiento o, si no viene, la de la CURP), ±1 año, como aviso.
 - Licencia: CURP, expedición (no futura ni antes del nacimiento de la CURP), folio y tipo (avisos), vigencia
   "PERMANENTE" o fecha no vencida; avisos si no es de la CDMX o si no se encontró el QR. La firma no da aviso:
   el frente real del diseño 2026 no la trae (lleva el escudo); `tiene_firma` queda solo como dato.
@@ -85,7 +93,7 @@ de `registry.DOCUMENT_SPECS` → validadores.
 | `python scripts/run_local.py <imagen>` | Procesa una imagen e imprime el JSON, sin levantar la API. |
 | `python scripts/bench_ocr.py <imagen>` | Tiempo por imagen en modo OCR con los modelos ya cargados. |
 | `python scripts/make_synthetic_ine.py samples/ine_sintetica.jpg` | Genera una INE ficticia para pruebas. |
-| `python scripts/make_synthetic_docs.py samples` | Genera un acta (PNG y PDF) y un pasaporte mexicano ficticios. |
+| `python scripts/make_synthetic_docs.py samples` | Genera un acta de nacimiento y una de defunción (PNG y PDF) y un pasaporte mexicano ficticios. |
 
 ## PWA (`web/`)
 
@@ -144,7 +152,7 @@ Vue 3 + Vite + TypeScript + vite-plugin-pwa. Contexto de producto en `PRODUCT.md
 - Imágenes reales solo en `samples/` (ignorado por git): son datos personales. Para pruebas compartidas, usar sintéticas.
 - Pendiente de verificar con credenciales reales: si la MRZ del reverso de la INE usa H/M o el M/F de ICAO
   (`TODO` en `ocr_parsers.parse_ine`), y los diseños de INE modelo C/D (las reglas se probaron con el acomodo E/F/G/H).
-- El acta solo se ha probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
+- Las actas (nacimiento y defunción) solo se han probado con documentos sintéticos. Falta medir con reales: el acomodo exacto de
   etiquetas del formato único del acta (las actas antiguas o estatales se leen parcialmente). El pasaporte ya se
   probó con 9 fotos reales (`samples/pasaportes/`, ignorado): el sexo impreso es M/F (masculino/femenino) como en la MRZ.
 - Licencia de la CDMX (diseño 2026) probada con 1 licencia real en 4 fotos (vertical, horizontal en los dos
